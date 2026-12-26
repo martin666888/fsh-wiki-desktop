@@ -482,7 +482,7 @@ async fn spawn_tab(app: &AppHandle, url: &str, pane: Pane, focus: Focus) -> Resu
             }
         })
         .on_navigation(move |url| {
-            if url.as_str() == "about:blank" {
+            if url.as_str() == "about:blank" || navigation::is_feishu_login_redirect(url) {
                 return true;
             }
             match navigation::classify(url) {

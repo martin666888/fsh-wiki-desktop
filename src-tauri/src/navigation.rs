@@ -27,6 +27,25 @@ pub(crate) fn classify(url: &Url) -> Destination {
     }
 }
 
+// 飞书登录需要在原 WebView 中完成豆包授权回跳，不能交给系统浏览器。
+pub(crate) fn is_feishu_login_redirect(url: &Url) -> bool {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.host_str() != Some("accounts.doubao.com")
+        || url.port_or_known_default() != Some(443)
+        || url.path() != "/flow-account/oauth/authorize/"
+    {
+        return false;
+    }
+    let mut callbacks = url.query_pairs().filter(|(key, _)| key == "redirect_uri");
+    let Some((_, callback)) = callbacks.next() else {
+        return false;
+    };
+    callbacks.next().is_none()
+        && callback == "https://www.feishu.cn/suite/passport/authentication/idpx/doubao/callback"
+}
+
 pub(crate) fn open_external(url: &Url) -> Result<(), String> {
     if classify(url) != Destination::Browser {
         return Err("仅允许在系统浏览器中打开 HTTP 或 HTTPS 链接".into());
@@ -74,6 +93,34 @@ mod tests {
         ] {
             assert_eq!(classify(&Url::parse(input).unwrap()), expected, "{input}");
         }
+    }
+
+    #[test]
+    fn login_redirect_stays_in_the_existing_view_only() {
+        let mut auth =
+            Url::parse("https://accounts.doubao.com/flow-account/oauth/authorize/").unwrap();
+        assert!(!is_feishu_login_redirect(&auth));
+        let callback = "https://www.feishu.cn/suite/passport/authentication/idpx/doubao/callback";
+        auth.query_pairs_mut().append_pair("redirect_uri", callback);
+        assert!(is_feishu_login_redirect(&auth));
+        assert_eq!(classify(&auth), Destination::Browser);
+        for invalid in [
+            "http://accounts.doubao.com/flow-account/oauth/authorize/",
+            "https://accounts.doubao.com:8443/flow-account/oauth/authorize/",
+            "https://accounts.doubao.com.example.org/flow-account/oauth/authorize/",
+            "https://user@accounts.doubao.com/flow-account/oauth/authorize/",
+            "https://accounts.doubao.com/other/",
+        ] {
+            let mut url = Url::parse(invalid).unwrap();
+            url.set_query(auth.query());
+            assert!(!is_feishu_login_redirect(&url), "{invalid}");
+        }
+        let mut wrong = auth.clone();
+        wrong.set_query(Some("redirect_uri=https://www.feishu.cn/other"));
+        assert!(!is_feishu_login_redirect(&wrong));
+        auth.query_pairs_mut()
+            .append_pair("redirect_uri", "https://example.org/");
+        assert!(!is_feishu_login_redirect(&auth));
     }
 
     #[test]

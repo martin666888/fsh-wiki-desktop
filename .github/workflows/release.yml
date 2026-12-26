@@ -75,8 +75,10 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "${{ github.ref_name }}"
           releaseBody: |
-            - 更新下载完成后，将已验证的 EXE 保存在 data/update 目录。
-            - 支持从有效缓存恢复缺失或损坏的 EXE，安装失败后保留文件。
+            - 修复未登录时飞书授权跳转被中断、登录页持续加载的问题。
+            - 分屏后左右两栏各有独立的标签栏，可分别新建、切换和关闭标签。
+            - 支持拖动标签排序、跨栏移动和合并两栏，保留已打开的页面。
+            - 设置窗口改为左侧切换「显示字体」和「关于」，右侧展示对应选项。
           releaseDraft: true
           prerelease: ${{ steps.metadata.outputs.prerelease }}
           includeUpdaterJson: false
