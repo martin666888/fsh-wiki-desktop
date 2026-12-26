@@ -1,0 +1,7 @@
+{
+  "productName": "飞书文档轻客户端测试版",
+  "identifier": "com.webstudy.feishu-desktop.test",
+  "bundle": {
+    "createUpdaterArtifacts": false
+  }
+}

@@ -1,0 +1,100 @@
+name: 测试打包
+run-name: "测试打包 #${{ github.run_number }} · ${{ github.ref_name }}"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows x64
+            runner: windows-latest
+            targets: x86_64-pc-windows-msvc
+          - platform: macOS Universal
+            runner: macos-15
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: ${{ matrix.targets }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+      - name: 检查版本、配置、签名规则和前端
+        id: check
+        run: npm run check
+      - name: 检查 Rust 并运行测试
+        run: npm run check:rust
+
+      - name: 构建 Windows 测试安装包
+        if: runner.os == 'Windows'
+        run: npm run tauri -- build --ci --config src-tauri/tauri.test.conf.json --bundles nsis -- --locked
+
+      - name: 验证 Windows 安装包
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          $installer = "src-tauri/target/release/bundle/nsis/飞书文档轻客户端测试版_${env:VERSION}_x64-setup.exe"
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $installer).Path)
+          if ($bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a -or
+              ![Text.Encoding]::ASCII.GetString($bytes).Contains("NullsoftInst")) {
+            throw "未找到有效的 NSIS 安装器"
+          }
+          $file = "FeishuDesktop-${env:VERSION}-test.$env:GITHUB_RUN_NUMBER.$env:GITHUB_RUN_ATTEMPT-windows-x64-setup.exe"
+          Copy-Item -LiteralPath $installer -Destination $file
+          "INSTALLER=$file" >> $env:GITHUB_ENV
+
+      - name: 构建 Mac 通用测试安装包
+        if: runner.os == 'macOS'
+        run: npm run tauri -- build --ci --config src-tauri/tauri.test.conf.json --target universal-apple-darwin --bundles app,dmg -- --locked
+
+      - name: 验证 Mac 版本、架构、签名和磁盘映像
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          bundle="src-tauri/target/universal-apple-darwin/release/bundle"
+          app="$bundle/macos/飞书文档轻客户端测试版.app"
+          dmg="$bundle/dmg/飞书文档轻客户端测试版_${VERSION}_universal.dmg"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$VERSION"
+          lipo "$app/Contents/MacOS/feishu-desktop" -verify_arch arm64 x86_64
+          codesign --verify --deep --strict "$app"
+          hdiutil verify "$dmg"
+          file="FeishuDesktop-${VERSION}-test.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT-macos-universal.dmg"
+          cp "$dmg" "$file"
+          echo "INSTALLER=$file" >> "$GITHUB_ENV"
+
+      - name: 上传测试安装包
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.INSTALLER }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14

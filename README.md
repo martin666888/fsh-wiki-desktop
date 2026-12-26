@@ -132,9 +132,17 @@ Mac 版当前限制：应用内自动更新、WebView2 闲置休眠、选页缩�
 
 WKWebView 在网页持久化 WebCrypto 密钥时可能请求访问钥匙串中的「应用名称 WebCrypto Master Key」。这是 WebKit 用来加密本地持久化密钥的主密钥，参见 [WebKit 源码](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/platform/LocalizedStrings.cpp#L1412-L1419)。若系统要求密码，通常使用登录钥匙串的密码；该密码一般与 Mac 登录密码相同。重新编译或更换应用身份后可能重新要求授权。拒绝可能影响网页加密密钥的持久化，但不影响构建和打包；本地验证无需为此授予长期访问。
 
+## 手动测试打包
+
+1. 在 GitHub 仓库打开 **Actions → 测试打包 → Run workflow**，选择要测试的分支，再点 **Run workflow**。首次使用前，默认分支和所选分支都要包含 `.github/workflows/test-build.yml`。
+2. 打开这次运行，在 **Artifacts** 下载 Windows x64 的 `setup.exe` 或 Mac 通用 `.dmg`（Apple Silicon 和 Intel）。文件名包含源码版本、运行编号和重试次数，保留 14 天。两边独立构建，一边失败时仍可下载另一边已成功上传的包。
+3. 安装后打开「飞书文档轻客户端测试版」。测试包通过 `src-tauri/tauri.test.conf.json` 使用独立名称和应用标识，保留源码版本号。Mac 使用临时签名，未经 Apple 公证。Windows 客户端仍会检查正式版更新，测试期间请勿安装正式版更新。
+
+该流程只接受手动触发，不读取发布私钥、不生成更新签名或 `latest.json`，也不会创建标签或 Release。普通分支推送仍走 Check，正式发布仍走 Release。
+
 ## Windows 构建与签名
 
-`bundle.createUpdaterArtifacts` 保持开启，发布构建必须取得原有签名私钥。公钥在 `tauri.conf.json` 中，私钥及密码保存在仓库之外；不要打印到日志或提交到 Git。
+正式构建的 `bundle.createUpdaterArtifacts` 保持开启，发布构建必须取得原有签名私钥。公钥在 `tauri.conf.json` 中，私钥及密码保存在仓库之外；不要打印到日志或提交到 Git。
 
 ```powershell
 $keyDir = Join-Path $env:USERPROFILE '.tauri'
