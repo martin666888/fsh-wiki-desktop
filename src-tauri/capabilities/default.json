@@ -18,6 +18,7 @@
     "allow-create-tab",
     "allow-close-tab",
     "allow-activate-tab",
+    "allow-move-tab",
     "allow-list-tabs",
     "allow-set-split",
     "allow-open-settings",

@@ -5,30 +5,41 @@ button, select { font: inherit; }
 button:focus-visible, select:focus-visible, [tabindex="0"]:focus-visible { outline: 2px solid #0067c0; outline-offset: -2px; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 .app { height: 100%; }
-.tabbar { height: 42px; display: flex; align-items: center; gap: 4px; padding: 0 8px; background: #e8eaed; border-bottom: 1px solid #d0d3d8; user-select: none; }
-.tab-workspace { position: relative; flex: 1 1 auto; min-width: 0; height: 100%; }
-.tab-scroll { display: flex; align-items: center; gap: 4px; height: 100%; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.tabbar { height: 42px; display: flex; align-items: center; gap: 4px; padding-right: 6px; background: #f3f4f6; border-bottom: 1px solid #e7e8eb; user-select: none; }
+.tab-workspace, .strip { display: flex; flex: 1 1 auto; align-items: center; min-width: 0; height: 100%; }
+.tab-workspace { position: relative; }
+.strip { padding: 0 8px; gap: 4px; flex-basis: 0; }
+.strip + .strip { border-left: 1px solid #cdd1d7; }
+.tab-rail { display: flex; align-items: center; min-width: 0; height: 100%; }
+.tab-arrow { display: grid; place-items: center; height: 28px; flex: none; border: 0; border-radius: 5px; background: transparent; color: #424853; cursor: pointer; }
+.tab-arrow:hover:enabled { background: #e0e3e8; }
+.tab-arrow:disabled { opacity: .28; cursor: default; }
+.tab-scroll { display: grid; grid-auto-flow: column; flex: 1; align-items: center; min-width: 0; height: 100%; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
 .tab-scroll::-webkit-scrollbar { height: 0; }
-.tab { display: flex; align-items: center; flex: 0 1 220px; min-width: 110px; height: 32px; background: #f1f2f4; border: 1px solid #d0d3d8; border-radius: 8px; font-size: 13px; color: #444; }
-.tab.active { background: #fff; border-color: #b2b7bf; color: #111; }
-.tab.split-tab { flex-basis: 320px; min-width: 180px; }
-.tab-split-icon { flex: 0 0 auto; margin-right: 7px; color: #667582; }
-.tab-title-divider { flex: 0 0 auto; width: 1px; height: 13px; margin: 0 8px; background: #cbd1d7; }
-.split-tab .tab-title { flex: 1; color: #68727c; }
-.split-tab.active .focused-title { color: #161b22; }
+.tab { display: flex; align-items: center; min-width: 0; height: 32px; border-radius: 7px; font-size: 13px; color: #575d66; }
+.tab:hover { background: #e9ebee; }
+.tab.active { background: #fff; color: #24272c; box-shadow: 0 1px 3px #17223b14; }
+.strip:has(+ .strip) .tab.focused, .strip + .strip .tab.focused { box-shadow: inset 0 -2px #4776ce, 0 1px 3px #17223b10; }
+.tab-select { touch-action: none; }
+.strip.receiving, .split-hint { background: #e1ebfc; }
+.tab.insert { border-left: 2px solid #386dcc; }
+.tab.insert-end { border-right: 2px solid #386dcc; }
+.split-hint { position: absolute; z-index: 1; top: 0; height: 41px; width: 50%; display: grid; place-items: center; color: #244e9c; font-size: 13px; pointer-events: none; }
+.split-hint.left { left: 0; }
+.split-hint.right { right: 0; }
 .tab-loading { flex: 0 0 auto; width: 10px; height: 10px; margin-left: 6px; border: 1.5px solid #ccd5df; border-top-color: #0067c0; border-radius: 50%; animation: tab-spin 1s linear infinite; }
 .tab-load-error { color: #a52a31; margin-left: 5px; }
 @keyframes tab-spin { to { transform: rotate(360deg); } }
 .split-controls { display: flex; flex: 0 0 auto; height: 28px; border-radius: 6px; }
-.split-controls.on { background: #d6d6d6; color: #303030; }
+.split-controls.on { background: #e6e9ef; color: #303947; }
 .split-toggle { display: flex; align-items: center; justify-content: center; gap: 5px; border: 0; background: transparent; color: inherit; border-radius: 5px; cursor: pointer; }
 .split-toggle { padding: 0 7px; font-size: 12px; }
 .split-toggle:hover:not(:disabled) { background: #cecece; }
 .split-toggle:disabled { opacity: .45; cursor: default; }
-.tab-select { min-width: 0; height: 100%; flex: 1; border: 0; border-radius: 7px; padding: 0 6px 0 12px; background: transparent; color: inherit; text-align: left; cursor: pointer; display: flex; align-items: center; }
+.tab-select { min-width: 0; height: 100%; flex: 1; border: 0; border-radius: 7px; padding: 0 4px 0 10px; background: transparent; color: inherit; text-align: left; cursor: pointer; display: flex; align-items: center; }
 .tab-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tab-close, .newtab, .settings-btn { flex: 0 0 auto; display: flex; align-items: center; justify-content: center; border: none; background: transparent; cursor: pointer; border-radius: 6px; width: 28px; height: 28px; color: #444; }
-.tab-close { color: #555; }
+.tab-close { width: 22px; height: 22px; margin-right: 4px; color: #555; }
 .tab-close:hover, .newtab:hover, .settings-btn:hover, .wbtn:hover { background: #dcdfe3; }
 .settings-btn { position: relative; }
 .settings-btn.dot::after { content: ""; position: absolute; top: 2px; right: 2px; width: 7px; height: 7px; border-radius: 50%; background: #0067c0; box-shadow: 0 0 0 1.5px #e8eaed; }
@@ -39,7 +50,7 @@ button:focus-visible, select:focus-visible, [tabindex="0"]:focus-visible { outli
 .bar-error-text { flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; white-space: nowrap; user-select: text; }
 .bar-error-text::-webkit-scrollbar { height: 0; }
 .bar-error button { flex: 0 0 auto; background: transparent; color: #8f1d24; border: none; padding: 3px; cursor: pointer; }
-.download-notice { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; max-width: min(360px, 30vw); height: 28px; padding: 0 6px 0 10px; border: 1px solid #c7d2df; border-radius: 6px; background: #f5f8fb; color: #36516e; font-size: 12px; opacity: 1; transition: opacity 250ms ease; }
+.download-notice { position: absolute; right: 242px; z-index: 1; display: flex; align-items: center; gap: 6px; min-width: 0; max-width: min(360px, 30vw); height: 28px; padding: 0 6px 0 10px; border: 1px solid #c7d2df; border-radius: 6px; background: #f5f8fb; color: #36516e; font-size: 12px; opacity: 1; transition: opacity 250ms ease; }
 .download-notice.fading { opacity: 0; }
 .download-notice-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; }
 .download-notice button { flex: 0 0 auto; width: 20px; height: 22px; border: 0; border-radius: 4px; background: transparent; color: inherit; cursor: pointer; }

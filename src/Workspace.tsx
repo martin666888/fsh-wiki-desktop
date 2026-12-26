@@ -84,12 +84,11 @@ function Picker({ snapshot, onExit }: { snapshot: TabsSnapshot; onExit: () => vo
   const mounted = useRef(true);
   const root = useRef<HTMLDivElement>(null);
   const left = isSplit(snapshot.layout) ? snapshot.layout.left : "";
-  const candidates = new Set(snapshot.groups.flatMap(group => group.layout.mode === "single" ? [group.layout.tab] : []));
-  const available = snapshot.tabs.filter(tab => candidates.has(tab.label));
+  const pages = new Map(snapshot.tabs.map(tab => [tab.label, tab]));
+  const available = snapshot.leftTabs.filter(id => id !== left).map(id => pages.get(id)!);
   const filtered = available.filter((tab) => tab.title.normalize("NFKC").toLocaleLowerCase().includes(query.trim().normalize("NFKC").toLocaleLowerCase()));
-  const selectable = filtered.filter((tab) => tab.label !== left);
   const otherCount = available.length;
-  const selectedCard = selectable.some((tab) => tab.label === focusedCard) ? focusedCard : selectable[0]?.label;
+  const selectedCard = filtered.some((tab) => tab.label === focusedCard) ? focusedCard : filtered[0]?.label;
 
   useEffect(() => {
     mounted.current = true;
@@ -126,20 +125,20 @@ function Picker({ snapshot, onExit }: { snapshot: TabsSnapshot; onExit: () => vo
     finally { busyRef.current = false; if (mounted.current) setBusy(false); }
   };
   const focusCard = (index: number) => {
-    const tab = selectable[Math.max(0, Math.min(selectable.length - 1, index))];
+    const tab = filtered[Math.max(0, Math.min(filtered.length - 1, index))];
     if (tab) { setFocusedCard(tab.label); cards.current.get(tab.label)?.focus(); }
   };
   const cardKey = (event: React.KeyboardEvent, label: string) => {
-    const index = selectable.findIndex((tab) => tab.label === label);
-    const first = selectable[0] && cards.current.get(selectable[0].label);
-    const columns = first ? selectable.filter((tab) => cards.current.get(tab.label)?.offsetTop === first.offsetTop).length || 1 : 1;
+    const index = filtered.findIndex((tab) => tab.label === label);
+    const first = filtered[0] && cards.current.get(filtered[0].label);
+    const columns = first ? filtered.filter((tab) => cards.current.get(tab.label)?.offsetTop === first.offsetTop).length || 1 : 1;
     switch (event.key) {
       case "ArrowRight": event.preventDefault(); focusCard(index + 1); break;
       case "ArrowLeft": event.preventDefault(); focusCard(index - 1); break;
       case "ArrowDown": event.preventDefault(); focusCard(index + columns); break;
       case "ArrowUp": event.preventDefault(); if (index < columns) search.current?.focus(); else focusCard(index - columns); break;
       case "Home": event.preventDefault(); focusCard(0); break;
-      case "End": event.preventDefault(); focusCard(selectable.length - 1); break;
+      case "End": event.preventDefault(); focusCard(filtered.length - 1); break;
     }
   };
 
@@ -156,9 +155,7 @@ function Picker({ snapshot, onExit }: { snapshot: TabsSnapshot; onExit: () => vo
       if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onExit(); }
     }}>
     <div className="picker-intro">
-      <span className="eyebrow">分屏浏览</span>
-      <h1 id="picker-title">选择另一篇文章</h1>
-      <p>选择一个独立标签，与当前页面合并为分屏标签。</p>
+      <h1 id="picker-title">在右栏打开</h1>
     </div>
     <div className="search-field">
       <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="m13 13 4 4"/></svg>
@@ -166,30 +163,30 @@ function Picker({ snapshot, onExit }: { snapshot: TabsSnapshot; onExit: () => vo
         onChange={(event) => { setQuery(event.target.value); setFocusedCard(null); }}
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing) return;
-          if (event.key === "ArrowDown" && selectable.length) { event.preventDefault(); focusCard(0); }
-          if (event.key === "Enter" && selectable.length === 1) { event.preventDefault(); void choose(selectable[0]); }
+          if (event.key === "ArrowDown" && filtered.length) { event.preventDefault(); focusCard(0); }
+          if (event.key === "Enter" && filtered.length === 1) { event.preventDefault(); void choose(filtered[0]); }
         }} />
       {query && <button type="button" aria-label="清空搜索" title="清空搜索" onClick={() => { setQuery(""); search.current?.focus(); }}>×</button>}
     </div>
     <p className="picker-error" role="alert">{error}</p>
     <div className="picker-list" aria-label="已打开的标签页">
-      <div className="list-caption"><span>已打开的页面</span><span aria-live="polite">{selectable.length} 篇可选</span></div>
+      <div className="list-caption"><span>已打开的页面</span><span aria-live="polite">{filtered.length} 篇可选</span></div>
       {otherCount === 0 && <div className="picker-empty">
-        <p>没有可加入的独立标签页。</p><span>打开飞书首页，找到想一起阅读的文章。</span>
+        <p>暂无其他标签页。</p><span>打开飞书首页，找到想一起阅读的文章。</span>
         <button type="button" className="primary-button" disabled={busy} onClick={() => { void create(); }}>{busy ? "正在打开…" : "在此打开首页"}</button>
       </div>}
-      {otherCount > 0 && selectable.length === 0 && <div className="picker-empty">
+      {otherCount > 0 && filtered.length === 0 && <div className="picker-empty">
         <p>没有找到匹配的标签页</p><span>试试其他关键词，或清空搜索重新选择。</span>
         <button type="button" className="secondary-button" onClick={() => { setQuery(""); search.current?.focus(); }}>清空搜索</button>
       </div>}
       <div className="card-grid">
-        {filtered.map((tab) => <button key={tab.label} type="button" className={`document-card ${tab.label === left ? "in-left" : ""}`}
+        {filtered.map((tab) => <button key={tab.label} type="button" className="document-card"
           ref={(element) => { if (element) cards.current.set(tab.label, element); else cards.current.delete(tab.label); }}
-          disabled={tab.label === left || busy} tabIndex={tab.label === selectedCard ? 0 : -1}
-          title={tab.title} aria-label={`${tab.title}${tab.label === left ? "，正在左侧显示，不可重复选择" : "，在右侧打开"}`}
+          disabled={busy} tabIndex={tab.label === selectedCard ? 0 : -1}
+          title={tab.title} aria-label={`${tab.title}，移到右栏`}
           onFocus={() => setFocusedCard(tab.label)} onKeyDown={(event) => cardKey(event, tab.label)} onClick={() => { void choose(tab); }}>
           <Preview tab={tab}/><span className="card-caption"><span className="card-title">{tab.title}</span>
-            <span className="card-detail">{tab.label === left ? "正在左侧显示" : tab.error ? "页面加载失败 · 可选择后重试" : "在右侧阅读"}</span>
+            <span className="card-detail">{tab.error ? "页面加载失败 · 可选择后重试" : "移到右栏"}</span>
           </span>
         </button>)}
       </div>
@@ -245,13 +242,13 @@ export default function Workspace() {
         if (previous && event.timeStamp - previous.time < 500
           && Math.abs(event.clientX - previous.x) < 4 && Math.abs(event.clientY - previous.y) < 4) {
           dividerPress.current = null;
-          void run("set_split_ratio", { ratio: 0.5, group: snapshot.activeGroup });
+          void run("set_split_ratio", { ratio: 0.5, session: snapshot.pickerSession });
           return;
         }
         dragLock.current = true; setDragging(true);
         void run("begin_split_resize").finally(() => { dragLock.current = false; setDragging(false); });
       }}
-      onDoubleClick={() => { void run("set_split_ratio", { ratio: 0.5, group: snapshot.activeGroup }); }}
+      onDoubleClick={() => { void run("set_split_ratio", { ratio: 0.5, session: snapshot.pickerSession }); }}
       onKeyDown={(event) => {
         const current = viewport.leftWidth / Math.max(1, viewport.width - 6);
         let ratio: number;
@@ -263,7 +260,7 @@ export default function Workspace() {
           case "Enter": ratio = 0.5; break;
           default: return;
         }
-        event.preventDefault(); void run("set_split_ratio", { ratio, group: snapshot.activeGroup });
+        event.preventDefault(); void run("set_split_ratio", { ratio, session: snapshot.pickerSession });
       }}><span/></div>
     <section className={`reading-pane ${layout.focused === "right" ? "current" : ""}`} style={{ left: viewport.rightX, right: 0 }} aria-label={layout.mode === "picking" ? "选择右侧文章" : "右侧文章"}>
 

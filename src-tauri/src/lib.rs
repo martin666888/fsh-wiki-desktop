@@ -16,7 +16,7 @@ use tauri::webview::{Color, WebviewBuilder};
 use tauri::{AppHandle, Emitter, Manager, Position, Size, WebviewUrl, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
-const SETTINGS_W: f64 = 430.0;
+const SETTINGS_W: f64 = 680.0;
 const SETTINGS_H: f64 = 480.0;
 // Suppress the browser menu on local app surfaces only; documents keep their default menu.
 const NO_DEFAULT_MENU_JS: &str =
@@ -146,6 +146,7 @@ pub fn run() {
             tabs::create_tab,
             tabs::close_tab,
             tabs::activate_tab,
+            tabs::move_tab,
             tabs::list_tabs,
             tabs::set_split,
             tabs::choose_split_tab,
@@ -198,7 +199,7 @@ pub fn run() {
             let scale = window.scale_factor()?;
             let inner = window.inner_size()?;
             let ui_builder = WebviewBuilder::new("ui", WebviewUrl::App("index.html".into()))
-                .background_color(Color(232, 234, 237, 255))
+                .background_color(Color(243, 244, 246, 255))
                 .initialization_script(NO_DEFAULT_MENU_JS)
                 .data_directory(data_dir().join("webview"));
             window.add_child(
@@ -239,7 +240,7 @@ pub fn run() {
             let startup_app = handle.clone();
             // WebView add/close hop to the UI thread: perform them from an async worker.
             tauri::async_runtime::spawn(async move {
-                if let Err(error) = tabs::create_tab(startup_app.clone(), None).await {
+                if let Err(error) = tabs::create_tab(startup_app.clone(), None, None).await {
                     report_ui_error(&startup_app, error);
                 }
             });

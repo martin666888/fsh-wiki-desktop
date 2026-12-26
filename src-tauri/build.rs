@@ -9,6 +9,7 @@ fn main() {
         "create_tab",
         "close_tab",
         "activate_tab",
+        "move_tab",
         "list_tabs",
         "set_split",
         "choose_split_tab",

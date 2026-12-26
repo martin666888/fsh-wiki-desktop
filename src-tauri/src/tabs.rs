@@ -26,18 +26,12 @@ pub(crate) struct TabInfo {
     pub navigation_id: u64,
 }
 
-#[derive(Clone, Serialize)]
-pub(crate) struct TabGroup {
-    pub id: String,
-    pub layout: Layout,
-}
-
 #[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TabsSnapshot {
     pub tabs: Vec<TabInfo>,
-    pub groups: Vec<TabGroup>,
-    pub active_group: Option<String>,
+    pub left_tabs: Vec<String>,
+    pub right_tabs: Vec<String>,
     pub active: Option<String>,
     pub revision: u64,
     pub layout: Layout,
@@ -91,7 +85,6 @@ pub(crate) fn focused(app: &AppHandle, label: &str) {
         return;
     }
     snap.layout.focus(pane);
-    sync_group(&mut snap);
     snap.active = snap.layout.active().map(str::to_owned);
     snap.revision += 1;
     drop(snap);
@@ -255,34 +248,18 @@ pub(crate) async fn apply(app: &AppHandle, focus: Focus) -> Result<(), String> {
     receive.await.map_err(|_| "窗口已关闭".to_string())?
 }
 
-pub(crate) async fn commit(
-    app: &AppHandle,
-    layout: Layout,
-    focus: Focus,
-    new_picker: bool,
-) -> Result<(), String> {
+// Only replace the tab order and layout. Navigation callbacks can update titles,
+// load errors and generation counters while a native view is being created.
+async fn commit(app: &AppHandle, next: TabsSnapshot, focus: Focus) -> Result<(), String> {
+    let state = app.state::<TabState>();
     let before = {
-        let state = app.state::<TabState>();
         let mut snap = state.snapshot.lock().unwrap();
-        let before = snap.layout.clone();
-        snap.layout = layout;
-        sync_group(&mut snap);
-        snap.active = snap.layout.active().map(str::to_owned);
-        if new_picker {
-            snap.picker_session += 1;
-        }
-        snap.revision += 1;
+        let before = snap.clone();
+        snap.apply_workspace(next);
         before
     };
     if let Err(error) = apply(app, focus).await {
-        {
-            let state = app.state::<TabState>();
-            let mut snap = state.snapshot.lock().unwrap();
-            snap.layout = before;
-            sync_group(&mut snap);
-            snap.active = snap.layout.active().map(str::to_owned);
-            snap.revision += 1;
-        }
+        state.snapshot.lock().unwrap().apply_workspace(before);
         let _ = apply(app, Focus::Keep).await;
         publish(app);
         return Err(error);
@@ -291,54 +268,134 @@ pub(crate) async fn commit(
     Ok(())
 }
 
-fn sync_group(snap: &mut TabsSnapshot) {
-    if let Some(group) = snap
-        .groups
-        .iter_mut()
-        .find(|g| Some(&g.id) == snap.active_group.as_ref())
-    {
-        group.layout = snap.layout.clone();
+impl TabsSnapshot {
+    fn apply_workspace(&mut self, next: Self) {
+        if self.layout.is_split() != next.layout.is_split()
+            || matches!(self.layout, Layout::Picking { .. })
+                != matches!(next.layout, Layout::Picking { .. })
+        {
+            self.picker_session += 1;
+        }
+        self.left_tabs = next.left_tabs;
+        self.right_tabs = next.right_tabs;
+        self.layout = next.layout;
+        self.active = self.layout.active().map(str::to_owned);
+        self.revision += 1;
+    }
+
+    fn owner(&self, label: &str) -> Result<Pane, String> {
+        if self.left_tabs.iter().any(|id| id == label) {
+            Ok(Pane::Left)
+        } else if self.right_tabs.iter().any(|id| id == label) {
+            Ok(Pane::Right)
+        } else {
+            Err("标签已关闭".into())
+        }
+    }
+
+    fn strip(&mut self, pane: Pane) -> &mut Vec<String> {
+        match pane {
+            Pane::Left => &mut self.left_tabs,
+            Pane::Right => &mut self.right_tabs,
+        }
+    }
+
+    fn insert(&mut self, label: String, pane: Pane, before: Option<&str>) -> Result<(), String> {
+        if pane == Pane::Right && !self.layout.is_split() {
+            return Err("分栏已关闭".into());
+        }
+        let tabs = self.strip(pane);
+        let index = match before {
+            Some(id) => tabs.iter().position(|t| t == id).ok_or("目标标签已移动")?,
+            None => tabs.len(),
+        };
+        tabs.insert(index, label.clone());
+        self.layout.select(label, pane);
+        Ok(())
+    }
+
+    fn merge(&mut self) {
+        self.left_tabs.append(&mut self.right_tabs);
+        self.layout.exit();
+    }
+
+    // Prefer the next tab in the same pane. Collapse only an empty pane.
+    fn remove(&mut self, label: &str) -> Result<(), String> {
+        let pane = self.owner(label)?;
+        let tabs = self.strip(pane);
+        let index = tabs.iter().position(|id| id == label).ok_or("标签已关闭")?;
+        tabs.remove(index);
+        let adjacent = tabs.get(index).or_else(|| tabs.last()).cloned();
+        if self.layout.pane(label).is_none() {
+            return Ok(());
+        }
+        let focused = self.layout.focused();
+        if let Some(next) = adjacent {
+            self.layout.select(next, pane);
+            self.layout.focus(focused);
+        } else {
+            let other = if pane == Pane::Left {
+                Pane::Right
+            } else {
+                Pane::Left
+            };
+            let tab = self
+                .layout
+                .document(other)
+                .ok_or("请至少保留一个标签")?
+                .to_owned();
+            self.merge();
+            self.layout = Layout::Single { tab };
+        }
+        Ok(())
+    }
+
+    fn move_tab(&mut self, label: &str, target: Pane, before: Option<&str>) -> Result<(), String> {
+        let source = self.owner(label)?;
+        if source == target {
+            if before == Some(label) {
+                return Ok(());
+            }
+            self.strip(source).retain(|id| id != label);
+        } else {
+            self.remove(label)?;
+        }
+        // Removing the final left tab promotes the right strip to the left.
+        let pane = if self.layout.is_split() {
+            target
+        } else {
+            Pane::Left
+        };
+        self.insert(label.to_owned(), pane, before)
+    }
+
+    fn split_at(&mut self, label: &str, side: Pane) -> Result<(), String> {
+        if !self.viewport.can_split {
+            return Err("请先扩大窗口再分栏".into());
+        }
+        if self.left_tabs.len() < 2 {
+            return Err("请先打开另一个标签".into());
+        }
+        self.layout.enter()?;
+        self.move_tab(label, Pane::Right, None)?;
+        if side == Pane::Left {
+            std::mem::swap(&mut self.left_tabs, &mut self.right_tabs);
+            if let Layout::Split {
+                left,
+                right,
+                focused,
+                ..
+            } = &mut self.layout
+            {
+                std::mem::swap(left, right);
+                *focused = Pane::Left;
+            }
+        }
+        Ok(())
     }
 }
 
-async fn switch_groups(
-    app: &AppHandle,
-    groups: Vec<TabGroup>,
-    active: String,
-    focus: Focus,
-) -> Result<(), String> {
-    let state = app.state::<TabState>();
-    let layout = groups
-        .iter()
-        .find(|g| g.id == active)
-        .ok_or("标签已关闭")?
-        .layout
-        .clone();
-    let (old_groups, old_active) = {
-        let mut snap = state.snapshot.lock().unwrap();
-        let old = (snap.groups.clone(), snap.active_group.clone());
-        snap.groups = groups;
-        snap.active_group = Some(active);
-        old
-    };
-    if let Err(error) = commit(app, layout, focus, true).await {
-        let mut snap = state.snapshot.lock().unwrap();
-        snap.groups = old_groups;
-        snap.active_group = old_active;
-        snap.revision += 1;
-        drop(snap);
-        publish(app);
-        return Err(error);
-    }
-    Ok(())
-}
-
-async fn spawn_tab(
-    app: &AppHandle,
-    url: &str,
-    picker_session: Option<u64>,
-    focus: Focus,
-) -> Result<String, String> {
+async fn spawn_tab(app: &AppHandle, url: &str, pane: Pane, focus: Focus) -> Result<String, String> {
     let parsed = url.parse::<tauri::Url>().map_err(|_| "链接格式无效")?;
     if navigation::classify(&parsed) != navigation::Destination::Document {
         return Err("应用内仅支持飞书或 Lark 的 HTTPS 文档链接".into());
@@ -484,22 +541,9 @@ async fn spawn_tab(
     let result = async {
         let webview = created.map_err(|e| format!("无法创建文档标签：{e}"))?;
         native::attach(&webview).await?;
-        let snap = state.snapshot.lock().unwrap().clone();
-        if let Some(session) = picker_session {
-            if session != snap.picker_session || !matches!(snap.layout, Layout::Picking { .. }) {
-                return Err("选页状态已改变，请重试".into());
-            }
-            let mut layout = snap.layout;
-            layout.select(label.clone(), Pane::Right);
-            commit(app, layout, focus, false).await
-        } else {
-            let mut groups = snap.groups;
-            groups.push(TabGroup {
-                id: label.clone(),
-                layout: Layout::Single { tab: label.clone() },
-            });
-            switch_groups(app, groups, label.clone(), focus).await
-        }
+        let mut snap = state.snapshot.lock().unwrap().clone();
+        snap.insert(label.clone(), pane, None)?;
+        commit(app, snap, focus).await
     }
     .await;
     if let Err(error) = result {
@@ -551,28 +595,8 @@ fn open_request<'a>(
         }
         match navigation::classify(&parsed) {
             navigation::Destination::Document => {
-                // Feishu's library opens documents with window.open. Inside a split
-                // it acts as a document chooser: reuse the originating pane instead.
-                // Actual document links and the toolbar's + keep creating normal tabs.
-                if let Some(view) = app.get_webview(source) {
-                    let reuse = view.url().ok().is_some_and(|url| {
-                        let snap = state.snapshot.lock().unwrap();
-                        snap.groups
-                            .iter()
-                            .any(|group| library_opens_in_pane(&group.layout, source, &url))
-                    });
-                    if reuse {
-                        view.navigate(parsed)
-                            .map_err(|e| format!("无法在分栏打开文章：{e}"))?;
-                        let mut layout = state.snapshot.lock().unwrap().layout.clone();
-                        if let Some(pane) = layout.pane(source) {
-                            layout.focus(pane);
-                            commit(app, layout, Focus::Content, false).await?;
-                        }
-                        return Ok(());
-                    }
-                }
-                spawn_tab(app, url, None, Focus::Content).await.map(|_| ())
+                let pane = state.snapshot.lock().unwrap().owner(source)?;
+                spawn_tab(app, url, pane, Focus::Content).await.map(|_| ())
             }
             navigation::Destination::Browser => navigation::open_external(&parsed),
             navigation::Destination::Denied => Err("不支持此链接协议，已阻止打开".into()),
@@ -580,21 +604,19 @@ fn open_request<'a>(
     })
 }
 
-fn library_opens_in_pane(layout: &Layout, source: &str, url: &tauri::Url) -> bool {
-    matches!(layout, Layout::Split { .. })
-        && layout.pane(source).is_some()
-        && navigation::classify(url) == navigation::Destination::Document
-        && (url.path() == "/drive" || url.path().starts_with("/drive/"))
-}
-
 #[tauri::command]
-pub(crate) async fn create_tab(app: AppHandle, url: Option<String>) -> Result<String, String> {
+pub(crate) async fn create_tab(
+    app: AppHandle,
+    url: Option<String>,
+    pane: Option<Pane>,
+) -> Result<String, String> {
     let state = app.state::<TabState>();
     let _operation = state.operations.lock().await;
+    let pane = pane.unwrap_or_else(|| state.snapshot.lock().unwrap().layout.focused());
     spawn_tab(
         &app,
         url.as_deref().unwrap_or(DEFAULT_URL),
-        None,
+        pane,
         Focus::Content,
     )
     .await
@@ -608,11 +630,12 @@ pub(crate) async fn activate_tab(
 ) -> Result<(), String> {
     let state = app.state::<TabState>();
     let _operation = state.operations.lock().await;
-    let snap = state.snapshot.lock().unwrap().clone();
-    switch_groups(
+    let mut snap = state.snapshot.lock().unwrap().clone();
+    let pane = snap.owner(&label)?;
+    snap.layout.select(label, pane);
+    commit(
         &app,
-        snap.groups,
-        label,
+        snap,
         if focus_content.unwrap_or(true) {
             Focus::Content
         } else {
@@ -631,63 +654,62 @@ pub(crate) async fn close_tab(
     let state = app.state::<TabState>();
     let _operation = state.operations.lock().await;
     let mut snap = state.snapshot.lock().unwrap().clone();
-    let Some(index) = snap.groups.iter().position(|g| g.id == label) else {
+    if snap.owner(&label).is_err() {
         return Ok(());
-    };
-    let closing = snap.groups[index].layout.clone();
-    let was_active = snap.active_group.as_deref() == Some(&label);
-    if snap.groups.len() == 1 {
-        spawn_tab(&app, DEFAULT_URL, None, Focus::Keep).await?;
+    }
+    if snap.left_tabs.len() + snap.right_tabs.len() == 1 {
+        spawn_tab(&app, DEFAULT_URL, Pane::Left, Focus::Keep).await?;
         snap = state.snapshot.lock().unwrap().clone();
     }
-    let mut groups = snap.groups.clone();
-    groups.remove(index);
-    let active = if snap.active_group.as_deref() == Some(&label) {
-        groups[index.min(groups.len() - 1)].id.clone()
-    } else {
-        snap.active_group.clone().ok_or("没有当前标签")?
-    };
-    let focus = if !was_active {
-        Focus::Keep
-    } else if focus_content.unwrap_or(true) {
+    let focus = if !focus_content.unwrap_or(true) {
+        Focus::Toolbar
+    } else if snap.layout.active() == Some(&label) {
         Focus::Content
     } else {
-        Focus::Toolbar
+        Focus::Keep
     };
-    switch_groups(&app, groups, active, focus).await?;
-    let mut failed = Vec::new();
-    for pane in [Pane::Left, Pane::Right] {
-        let Some(document) = closing.document(pane) else {
-            continue;
-        };
-        if let Some(view) = app.get_webview(document) {
-            if let Err(error) = view.close() {
-                failed.push((document.to_owned(), error.to_string()));
-                continue;
-            }
+    let before = snap.clone();
+    snap.remove(&label)?;
+    commit(&app, snap, focus).await?;
+    if let Some(view) = app.get_webview(&label) {
+        if let Err(error) = view.close() {
+            commit(&app, before, Focus::Keep).await?;
+            return Err(format!("无法关闭标签：{error}"));
         }
-        let mut snap = state.snapshot.lock().unwrap();
-        snap.tabs.retain(|t| t.label != document);
-        snap.revision += 1;
     }
-    // If a native close failed, keep the surviving page reachable as a normal tab.
     {
         let mut snap = state.snapshot.lock().unwrap();
-        for (document, _) in &failed {
-            snap.groups.push(TabGroup {
-                id: format!("group-{}", state.counter.fetch_add(1, Ordering::Relaxed)),
-                layout: Layout::Single {
-                    tab: document.clone(),
-                },
-            });
-        }
+        snap.tabs.retain(|tab| tab.label != label);
         snap.revision += 1;
     }
     publish(&app);
-    if let Some((_, error)) = failed.first() {
-        return Err(format!("部分页面无法关闭，已保留标签：{error}"));
-    }
     Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn move_tab(
+    app: AppHandle,
+    label: String,
+    pane: Pane,
+    before: Option<String>,
+    session: u64,
+    split: bool,
+) -> Result<(), String> {
+    let state = app.state::<TabState>();
+    let _operation = state.operations.lock().await;
+    let mut snap = state.snapshot.lock().unwrap().clone();
+    if session != snap.picker_session {
+        return Err("分栏已改变，请重新拖动".into());
+    }
+    if split {
+        snap.split_at(&label, pane)?;
+    } else {
+        if pane == Pane::Right && !snap.layout.is_split() {
+            return Err("右栏已关闭".into());
+        }
+        snap.move_tab(&label, pane, before.as_deref())?;
+    }
+    commit(&app, snap, Focus::Content).await
 }
 
 #[tauri::command]
@@ -700,11 +722,10 @@ pub(crate) async fn set_split(app: AppHandle, enabled: bool) -> Result<(), Strin
     let state = app.state::<TabState>();
     let _operation = state.operations.lock().await;
     apply(&app, Focus::Keep).await?;
-    let snap = state.snapshot.lock().unwrap().clone();
+    let mut snap = state.snapshot.lock().unwrap().clone();
     if enabled == snap.layout.is_split() {
         return Ok(());
     }
-    let mut layout = snap.layout;
     if enabled {
         if !snap.viewport.can_split {
             return Err(format!(
@@ -712,25 +733,12 @@ pub(crate) async fn set_split(app: AppHandle, enabled: bool) -> Result<(), Strin
                 crate::layout::MIN_SPLIT_WIDTH as u32
             ));
         }
-        layout.enter()?;
+        snap.layout.enter()?;
+        commit(&app, snap, Focus::Picker).await
     } else {
-        let mut groups = snap.groups;
-        let active = snap.active_group.ok_or("没有当前标签")?;
-        let detached_id = format!("group-{}", state.counter.fetch_add(1, Ordering::Relaxed));
-        detach_group(&mut groups, &active, detached_id)?;
-        return switch_groups(&app, groups, active, Focus::Content).await;
+        snap.merge();
+        commit(&app, snap, Focus::Content).await
     }
-    commit(
-        &app,
-        layout,
-        if enabled {
-            Focus::Picker
-        } else {
-            Focus::Content
-        },
-        enabled,
-    )
-    .await
 }
 
 #[tauri::command]
@@ -745,10 +753,12 @@ pub(crate) async fn choose_split_tab(
     if !matches!(snap.layout, Layout::Picking { .. }) || session != snap.picker_session {
         return Err("选页状态已改变，请重新选择".into());
     }
-    let mut groups = snap.groups;
-    let active = snap.active_group.ok_or("没有当前标签")?;
-    merge_group(&mut groups, &active, &label)?;
-    switch_groups(&app, groups, active, Focus::Content).await
+    if snap.layout.document(Pane::Left) == Some(&label) {
+        return Err("此页面正在左侧显示".into());
+    }
+    let mut snap = snap;
+    snap.move_tab(&label, Pane::Right, None)?;
+    commit(&app, snap, Focus::Content).await
 }
 
 #[tauri::command]
@@ -759,7 +769,7 @@ pub(crate) async fn create_split_page(app: AppHandle, session: u64) -> Result<St
     if session != snap.picker_session || !matches!(snap.layout, Layout::Picking { .. }) {
         return Err("选页状态已改变，请重试".into());
     }
-    spawn_tab(&app, DEFAULT_URL, Some(session), Focus::Content).await
+    spawn_tab(&app, DEFAULT_URL, Pane::Right, Focus::Content).await
 }
 
 #[tauri::command]
@@ -770,20 +780,19 @@ pub(crate) async fn focus_pane(
 ) -> Result<(), String> {
     let state = app.state::<TabState>();
     let _operation = state.operations.lock().await;
-    let mut layout = state.snapshot.lock().unwrap().layout.clone();
-    if !layout.is_split() {
+    let mut snap = state.snapshot.lock().unwrap().clone();
+    if !snap.layout.is_split() {
         return Ok(());
     }
-    layout.focus(pane);
+    snap.layout.focus(pane);
     commit(
         &app,
-        layout,
+        snap,
         if focus_content {
             Focus::Content
         } else {
             Focus::Keep
         },
-        false,
     )
     .await
 }
@@ -792,20 +801,21 @@ pub(crate) async fn focus_pane(
 pub(crate) async fn set_split_ratio(
     app: AppHandle,
     ratio: f64,
-    group: Option<String>,
+    session: u64,
 ) -> Result<(), String> {
     let state = app.state::<TabState>();
     let _operation = state.operations.lock().await;
     let snap = state.snapshot.lock().unwrap().clone();
-    if group.is_some() && snap.active_group != group {
+    if snap.picker_session != session {
         return Ok(());
     }
     if snap.viewport.suspended {
         return Err("请先扩大窗口再调整分屏".into());
     }
-    let mut layout = snap.layout;
-    layout.set_ratio(ratio.clamp(snap.viewport.min_ratio, 1.0 - snap.viewport.min_ratio))?;
-    commit(&app, layout, Focus::Keep, false).await
+    let mut snap = snap;
+    snap.layout
+        .set_ratio(ratio.clamp(snap.viewport.min_ratio, 1.0 - snap.viewport.min_ratio))?;
+    commit(&app, snap, Focus::Keep).await
 }
 
 #[tauri::command]
@@ -867,152 +877,90 @@ pub(crate) fn report_workspace_error(app: AppHandle, message: String) {
     report_ui_error(&app, message.chars().take(2048).collect());
 }
 
-fn merge_group(groups: &mut Vec<TabGroup>, active: &str, label: &str) -> Result<(), String> {
-    let current = groups
-        .iter()
-        .position(|g| g.id == active)
-        .ok_or("标签已关闭")?;
-    if !matches!(groups[current].layout, Layout::Picking { .. }) {
-        return Err("当前标签不在选页状态".into());
-    }
-    let candidate = groups
-        .iter()
-        .position(|g| matches!(&g.layout, Layout::Single { tab } if tab == label))
-        .ok_or("该页面已关闭或已属于其他分屏标签，请重新选择")?;
-    if current == candidate {
-        return Err("不能重复选择当前页面".into());
-    }
-    groups.remove(candidate);
-    groups
-        .iter_mut()
-        .find(|g| g.id == active)
-        .unwrap()
-        .layout
-        .select(label.into(), Pane::Right);
-    Ok(())
-}
-
-fn detach_group(
-    groups: &mut Vec<TabGroup>,
-    active: &str,
-    detached_id: String,
-) -> Result<(), String> {
-    let index = groups
-        .iter()
-        .position(|g| g.id == active)
-        .ok_or("标签已关闭")?;
-    let layout = &mut groups[index].layout;
-    let retained = layout.retained().map(str::to_owned);
-    let detached = [layout.document(Pane::Left), layout.document(Pane::Right)]
-        .into_iter()
-        .flatten()
-        .find(|label| Some(*label) != retained.as_deref())
-        .map(str::to_owned);
-    layout.exit();
-    if let Some(tab) = detached {
-        groups.insert(
-            index + 1,
-            TabGroup {
-                id: detached_id,
-                layout: Layout::Single { tab },
-            },
-        );
-    }
-    Ok(())
-}
-
 #[cfg(test)]
-mod group_tests {
+mod pane_tests {
     use super::*;
-    #[test]
-    fn library_links_reuse_only_their_existing_split_pane() {
-        let split = Layout::Split {
-            left: "a".into(),
-            right: "b".into(),
-            focused: Pane::Right,
-            ratio: 0.5,
-        };
-        for (url, expected) in [
-            ("https://www.feishu.cn/drive/home/", true),
-            ("https://tenant.feishu.cn/drive/folder/abc", true),
-            ("https://tenant.larksuite.com/drive/home/?from=split", true),
-            ("https://tenant.feishu.cn/docx/abc", false),
-            ("https://tenant.feishu.cn/wiki/abc", false),
-            ("https://accounts.feishu.cn/accounts/page/login", false),
-            ("https://example.com/drive/home/", false),
-        ] {
-            let url = tauri::Url::parse(url).unwrap();
-            assert_eq!(library_opens_in_pane(&split, "b", &url), expected);
-            assert!(!library_opens_in_pane(&split, "background", &url));
-            assert!(!library_opens_in_pane(
-                &Layout::Single { tab: "b".into() },
-                "b",
-                &url
-            ));
+
+    fn workspace() -> TabsSnapshot {
+        let mut snap = TabsSnapshot::default();
+        snap.viewport.can_split = true;
+        for label in ["a", "b", "c"] {
+            snap.insert(label.into(), Pane::Left, None).unwrap();
         }
+        snap
     }
-    fn single(id: &str) -> TabGroup {
-        TabGroup {
-            id: id.into(),
-            layout: Layout::Single { tab: id.into() },
-        }
-    }
+
     #[test]
-    fn merging_consumes_one_tab_and_preserves_other_pairs() {
-        let mut groups = vec![single("a"), single("b"), single("c"), single("d")];
-        groups[0].layout.enter().unwrap();
-        merge_group(&mut groups, "a", "b").unwrap();
-        assert_eq!(groups.len(), 3);
-        groups[0].layout.set_ratio(0.6).unwrap();
-        let first_pair = groups[0].layout.clone();
-        groups[1].layout.enter().unwrap();
-        assert!(merge_group(&mut groups, "c", "a").is_err());
-        merge_group(&mut groups, "c", "d").unwrap();
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].layout, first_pair);
-        assert_eq!(groups[1].layout.document(Pane::Right), Some("d"));
-        groups.push(single("new"));
-        assert_eq!(groups[0].layout, first_pair);
-        assert!(matches!(groups[2].layout, Layout::Single { .. }));
+    fn each_strip_keeps_its_selection_and_ratio() {
+        let mut s = workspace();
+        s.layout.enter().unwrap();
+        s.move_tab("b", Pane::Right, None).unwrap();
+        s.layout.set_ratio(0.6).unwrap();
+        s.insert("d".into(), Pane::Right, None).unwrap();
+        s.layout.select("a".into(), s.owner("a").unwrap());
+        assert_eq!(s.layout.document(Pane::Right), Some("d"));
+        s.layout.select("b".into(), s.owner("b").unwrap());
+        assert_eq!(s.layout.document(Pane::Left), Some("a"));
+        assert_eq!(s.layout.ratio(), 0.6);
+        s.merge();
+        assert_eq!(s.left_tabs, ["a", "c", "b", "d"]);
+        assert!(s.right_tabs.is_empty());
+        assert_eq!(s.layout.active(), Some("b"));
     }
+
     #[test]
-    fn switching_retains_each_groups_focus_and_ratio() {
-        let mut a = single("a");
-        a.layout.enter().unwrap();
-        a.layout.select("b".into(), Pane::Right);
-        a.layout.set_ratio(0.6).unwrap();
-        let original = a.layout.clone();
-        let mut snapshot = TabsSnapshot {
-            groups: vec![a, single("c")],
-            active_group: Some("c".into()),
-            layout: Layout::Single { tab: "c".into() },
-            ..Default::default()
-        };
-        sync_group(&mut snapshot);
-        assert_eq!(snapshot.groups[0].layout, original);
-        snapshot.active_group = Some("a".into());
-        snapshot.layout = snapshot.groups[0].layout.clone();
-        assert_eq!(snapshot.layout.ratio(), 0.6);
-        assert_eq!(snapshot.layout.active(), Some("b"));
-        snapshot.layout.focus(Pane::Left);
-        sync_group(&mut snapshot);
-        assert_eq!(snapshot.groups[0].layout.active(), Some("a"));
-        assert_eq!(
-            snapshot.groups[1].layout,
-            Layout::Single { tab: "c".into() }
-        );
+    fn moving_the_selected_tab_preserves_the_neighbor() {
+        let mut s = workspace();
+        s.split_at("c", Pane::Right).unwrap();
+        assert_eq!(s.layout.document(Pane::Left), Some("b"));
+        s.move_tab("b", Pane::Right, Some("c")).unwrap();
+        assert_eq!(s.right_tabs, ["b", "c"]);
+        assert_eq!(s.layout.document(Pane::Left), Some("a"));
+        s.move_tab("a", Pane::Right, Some("c")).unwrap();
+        assert_eq!(s.left_tabs, ["b", "a", "c"]);
+        assert!(!s.layout.is_split());
+        assert_eq!(s.layout.active(), Some("a"));
     }
+
     #[test]
-    fn exiting_pair_detaches_without_losing_documents_or_tab_identity() {
-        let mut groups = vec![single("a"), single("b")];
-        groups[0].layout.enter().unwrap();
-        merge_group(&mut groups, "a", "b").unwrap();
-        detach_group(&mut groups, "a", "detached".into()).unwrap();
-        assert_eq!(groups[0].id, "a");
-        assert_eq!(groups[0].layout, Layout::Single { tab: "b".into() });
-        assert_eq!(groups[1].layout, Layout::Single { tab: "a".into() });
-        groups[0].layout.enter().unwrap();
-        detach_group(&mut groups, "a", "unused".into()).unwrap();
-        assert_eq!(groups.len(), 2);
+    fn closing_a_tab_never_closes_its_partner() {
+        let mut s = workspace();
+        s.split_at("a", Pane::Left).unwrap();
+        s.remove("c").unwrap();
+        assert_eq!(s.layout.active(), Some("a"));
+        assert_eq!(s.layout.document(Pane::Right), Some("b"));
+        s.remove("a").unwrap();
+        assert_eq!(s.left_tabs, ["b"]);
+        assert_eq!(s.layout, Layout::Single { tab: "b".into() });
+    }
+
+    #[test]
+    fn reorder_and_close_background_tab() {
+        let mut s = workspace();
+        s.move_tab("c", Pane::Left, Some("a")).unwrap();
+        assert_eq!(s.left_tabs, ["c", "a", "b"]);
+        s.remove("a").unwrap();
+        assert_eq!(s.layout.active(), Some("c"));
+        s.split_at("b", Pane::Right).unwrap();
+        s.remove("b").unwrap();
+        assert_eq!(s.layout, Layout::Single { tab: "c".into() });
+    }
+
+    #[test]
+    fn session_changes_only_on_layout_transitions() {
+        let mut s = workspace();
+        let mut next = s.clone();
+        next.layout.enter().unwrap();
+        s.apply_workspace(next);
+        let session = s.picker_session;
+        let mut next = s.clone();
+        next.layout.set_ratio(0.55).unwrap();
+        s.apply_workspace(next);
+        assert_eq!(s.picker_session, session);
+        let mut next = s.clone();
+        next.move_tab("a", Pane::Right, None).unwrap();
+        s.apply_workspace(next);
+        assert_ne!(s.picker_session, session);
+        assert_eq!(s.active.as_deref(), Some("a"));
     }
 }

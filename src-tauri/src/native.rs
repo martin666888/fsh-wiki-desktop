@@ -216,27 +216,23 @@ async fn capture(_: &tauri::Webview) -> Option<String> {
 #[tauri::command]
 pub(crate) async fn begin_split_resize(app: AppHandle) -> Result<(), String> {
     let state = app.state::<TabState>();
-    let (original, original_group) = {
+    let (original, session) = {
         let snap = state.snapshot.lock().unwrap();
         if !snap.layout.is_split() || snap.viewport.suspended {
             return Err("当前无法调整分屏".into());
         }
-        (snap.layout.ratio(), snap.active_group.clone())
+        (snap.layout.ratio(), snap.picker_session)
     };
     if state.dragging.swap(true, Ordering::AcqRel) {
         return Ok(());
     }
-    let result = drag(&app, original, original_group).await;
+    let result = drag(&app, original, session).await;
     state.dragging.store(false, Ordering::Release);
     result
 }
 
 #[cfg(windows)]
-async fn drag(
-    app: &AppHandle,
-    original: f64,
-    original_group: Option<String>,
-) -> Result<(), String> {
+async fn drag(app: &AppHandle, original: f64, session: u64) -> Result<(), String> {
     use windows_sys::Win32::{
         Foundation::POINT,
         UI::{
@@ -275,8 +271,8 @@ async fn drag(
                 .snapshot
                 .lock()
                 .unwrap()
-                .active_group
-                != original_group
+                .picker_session
+                != session
             {
                 break;
             }
@@ -306,16 +302,7 @@ async fn drag(
                 break;
             };
             if cancelled {
-                let state = app.state::<TabState>();
-                let _operation = state.operations.lock().await;
-                let snap = state.snapshot.lock().unwrap().clone();
-                if snap.active_group != original_group {
-                    break;
-                }
-                let mut layout = snap.layout;
-                if layout.set_ratio(original).is_ok() {
-                    tabs::commit(app, layout, tabs::Focus::Keep, false).await?;
-                }
+                tabs::set_split_ratio(app.clone(), original, session).await?;
                 break;
             }
             if !down {
@@ -328,7 +315,7 @@ async fn drag(
             let ratio = ((x - DIVIDER_WIDTH / 2.0) / (snap.viewport.width - DIVIDER_WIDTH))
                 .clamp(snap.viewport.min_ratio, 1.0 - snap.viewport.min_ratio);
             if (ratio - snap.layout.ratio()).abs() > 0.0005 {
-                tabs::set_split_ratio(app.clone(), ratio, original_group.clone()).await?;
+                tabs::set_split_ratio(app.clone(), ratio, session).await?;
             }
             tokio::time::sleep(Duration::from_millis(16)).await;
         }
@@ -349,6 +336,6 @@ async fn drag(
 }
 
 #[cfg(not(windows))]
-async fn drag(_: &AppHandle, _: f64, _: Option<String>) -> Result<(), String> {
+async fn drag(_: &AppHandle, _: f64, _: u64) -> Result<(), String> {
     Err("当前平台不支持原生分隔线拖动".into())
 }

@@ -1,31 +1,100 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { errorMessage } from "./feedback";
 import { isUpdateStatus, needsAttention } from "./update";
-import { EMPTY_SNAPSHOT, isSplit, isTabsSnapshot, type TabsSnapshot } from "./tabs";
+import { EMPTY_SNAPSHOT, isSplit, isTabsSnapshot, type Pane, type TabsSnapshot } from "./tabs";
 import "./App.css";
 import { DownloadNotice } from "./DownloadNotice";
 
 const DEFAULT_URL = "https://www.feishu.cn/drive/home/";
 
+interface DropTarget { pane: Pane; before: string | null; split: boolean; }
 interface BarError { message: string; retry?: () => void; }
+
+const TAB_GAP = 3;
+const ARROW_WIDTH = 24;
+const MIN_TAB_WIDTH = 110;
+
+function TabScroller({ name, count, selected, index, children }: {
+  name: string; count: number; selected: string | null; index: number; children: React.ReactNode;
+}) {
+  const rail = useRef<HTMLDivElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+  const [edges, setEdges] = useState({ left: false, right: false });
+
+  // Measure the available space including the arrows, so showing them never
+  // changes the overflow decision. Leave room for whole tabs at either end.
+  useLayoutEffect(() => {
+    const element = rail.current!;
+    const measure = () => setWidth(element.clientWidth);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  const overflow = count > 1 && width > 0 && count * (MIN_TAB_WIDTH + TAB_GAP) - TAB_GAP > width;
+  const slots = overflow
+    ? Math.max(1, Math.floor((width - 2 * ARROW_WIDTH + TAB_GAP) / (MIN_TAB_WIDTH + TAB_GAP)))
+    : Math.max(1, count);
+
+  const updateEdges = () => {
+    const el = list.current!;
+    const left = el.scrollLeft > 1;
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+    setEdges(old => old.left === left && old.right === right ? old : { left, right });
+  };
+  useLayoutEffect(() => {
+    const el = list.current!;
+    el.children[index]?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    updateEdges();
+  }, [selected, index, width, count]);
+
+  const reveal = (direction: "left" | "right") => {
+    const el = list.current!;
+    const bounds = el.getBoundingClientRect();
+    const tabs = Array.from(el.children);
+    const next = direction === "left"
+      ? tabs.reverse().find(tab => tab.getBoundingClientRect().left < bounds.left - 1)
+      : tabs.find(tab => tab.getBoundingClientRect().right > bounds.right + 1);
+    next?.scrollIntoView({ block: "nearest", inline: direction === "left" ? "start" : "end" });
+  };
+  const arrow = (direction: "left" | "right") => {
+    const title = direction === "left" ? "向左滚动标签" : "向右滚动标签";
+    return <button type="button" className="tab-arrow" style={{ width: ARROW_WIDTH }}
+      disabled={!edges[direction]} title={title} aria-label={name + "，" + title} onClick={() => reveal(direction)}>
+      <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+        <path d={direction === "left" ? "M10 3.5 5.5 8 10 12.5" : "M6 3.5 10.5 8 6 12.5"} />
+      </svg>
+    </button>;
+  };
+
+  return <div ref={rail} className="tab-rail" style={{ width: Math.max(0, count * (178 + TAB_GAP) - TAB_GAP) }}>
+    {overflow && arrow("left")}
+    <div ref={list} className="tab-scroll" role="tablist" aria-label={name} aria-describedby="tab-help" data-tauri-drag-region
+      style={{ gap: TAB_GAP, gridAutoColumns: `calc((100% - ${(slots - 1) * TAB_GAP}px) / ${slots})` }}
+      onScroll={updateEdges}
+      onWheel={event => {
+        if (!event.ctrlKey && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+          const unit = event.deltaMode === 1 ? 24 : event.deltaMode === 2 ? event.currentTarget.clientWidth : 1;
+          event.currentTarget.scrollLeft += event.deltaY * unit;
+        }
+      }}>
+      {children}
+    </div>
+    {overflow && arrow("right")}
+  </div>;
+}
 
 export default function App() {
   const [snapshot, setSnapshot] = useState<TabsSnapshot>(EMPTY_SNAPSHOT);
-  const active = snapshot.activeGroup;
-  const tabs = snapshot.groups.map(group => {
-    const layout = group.layout;
-    const page = (label: string) => snapshot.tabs.find(tab => tab.label === label);
-    const left = layout.mode === "single" ? page(layout.tab) : isSplit(layout) ? page(layout.left) : undefined;
-    const right = layout.mode === "split" ? page(layout.right) : undefined;
-    return { label: group.id, title: right ? `${left?.title} | ${right.title}` : left?.title || "新标签页",
-      leftTitle: left?.title || "新标签页", rightTitle: right?.title,
-      split: isSplit(layout), focused: isSplit(layout) ? layout.focused : "left",
-      loading: left?.loading || right?.loading,
-      error: left?.error || right?.error, errorLabel: left?.error ? left.label : right?.error ? right.label : null };
-  });
+  const { active, layout, viewport, leftTabs, rightTabs } = snapshot;
+  const pages = new Map(snapshot.tabs.map(tab => [tab.label, tab]));
+  const left = layout.mode === "single" ? layout.tab : isSplit(layout) ? layout.left : null;
+  const right = layout.mode === "split" ? layout.right : null;
+  const stripIds = (pane: Pane) => pane === "left" ? leftTabs : rightTabs;
   const latestRevision = useRef(-1);
   const [maximized, setMaximized] = useState(false);
   const [updateReady, setUpdateReady] = useState(false);
@@ -34,13 +103,16 @@ export default function App() {
   const dismissNotice = useCallback(() => setNotice(null), []);
   const [connectionAttempt, setConnectionAttempt] = useState(0);
   const tabButtons = useRef(new Map<string, HTMLButtonElement>());
-  const tabScroll = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ label: string; x: number; y: number; session: number; moved: boolean } | null>(null);
+  const [drop, setDrop] = useState<DropTarget | null>(null);
+  const suppressClick = useRef(false);
   const focusAfterClose = useRef<string | null>(null);
   const newTabButton = useRef<HTMLButtonElement>(null);
   const splitLock = useRef(false);
   const [splitBusy, setSplitBusy] = useState(false);
-  const split = isSplit(snapshot.layout);
-  const toolbarTab = active ?? tabs[0]?.label;
+  const split = isSplit(layout);
+  const splitAction = layout.mode === "picking" ? "取消选页" : split ? "合并两栏" : "分屏浏览";
+
 
   const reportError = useCallback((context: string, reason: unknown, retry?: () => void) => {
     setError({ message: `${context}：${errorMessage(reason)}`, retry });
@@ -136,32 +208,16 @@ export default function App() {
   }, [connectionAttempt, reportError]);
 
   useEffect(() => {
-    const button = active ? tabButtons.current.get(active) : undefined;
-    button?.closest(".tab")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [active, tabs.length]);
-
-  useEffect(() => {
-    if (focusAfterClose.current && !tabs.some((tab) => tab.label === focusAfterClose.current)) {
-      const button = active ? tabButtons.current.get(active) : undefined;
+    const closed = focusAfterClose.current;
+    if (closed && !leftTabs.includes(closed) && !rightTabs.includes(closed)) {
       focusAfterClose.current = null;
-      (button ?? newTabButton.current)?.focus();
+      (active && tabButtons.current.get(active) || newTabButton.current)?.focus();
     }
-  }, [active, tabs]);
+  }, [active, leftTabs, rightTabs]);
 
-  useEffect(() => {
-    const scroller = tabScroll.current;
-    if (!scroller) return;
-    const onWheel = (event: WheelEvent) => {
-      if (event.ctrlKey || Math.abs(event.deltaX) >= Math.abs(event.deltaY) || scroller.scrollWidth <= scroller.clientWidth) return;
-      event.preventDefault();
-      const unit = event.deltaMode === 1 ? 24 : event.deltaMode === 2 ? scroller.clientWidth : 1;
-      scroller.scrollLeft += event.deltaY * unit;
-    };
-    scroller.addEventListener("wheel", onWheel, { passive: false });
-    return () => scroller.removeEventListener("wheel", onWheel);
-  }, []);
-
-  const newTab = () => { void perform("无法新建标签页", () => invoke("create_tab", { url: DEFAULT_URL })); };
+  const newTab = (pane: Pane) => {
+    void perform("无法新建标签页", () => invoke("create_tab", { url: DEFAULT_URL, pane }));
+  };
   const activateTab = (label: string, keyboard = false) => {
     if (keyboard) tabButtons.current.get(label)?.focus();
     void perform("无法切换标签页", () => invoke("activate_tab", { label, focusContent: !keyboard }));
@@ -172,56 +228,139 @@ export default function App() {
       if (!ok) focusAfterClose.current = null;
     });
   };
-  const navigateTabs = (event: React.KeyboardEvent, label: string) => {
-    const index = tabs.findIndex((tab) => tab.label === label);
+  const moveTab = (label: string, target: DropTarget, session: number) => {
+    void perform("无法移动标签", () => invoke("move_tab", { label, ...target, session }));
+  };
+  const divider = viewport.suspended ? Math.round(viewport.width * 0.42) : (viewport.leftWidth + viewport.rightX) / 2;
+  // The toolbar is a separate WebView. Pointer capture keeps coordinates relative
+  // to its top-left corner even when the pointer is over a document.
+  const dropTarget = (x: number, y: number, label: string): DropTarget | null => {
+    if (x < 0 || x > window.innerWidth || y < 0 || y > viewport.height + window.innerHeight) return null;
+    const edge = Math.min(160, window.innerWidth * 0.16);
+    if (!split && y >= window.innerHeight) {
+      if (!viewport.canSplit || leftTabs.length < 2 || (x > edge && x < window.innerWidth - edge)) return null;
+      return { pane: x < edge ? "left" : "right", before: null, split: true };
+    }
+    const pane = split && x >= divider ? "right" : "left";
+    if (y >= window.innerHeight && stripIds(pane).includes(label)) return null;
+    const before = stripIds(pane).find(id => {
+      if (id === label || y >= window.innerHeight) return false;
+      const rect = tabButtons.current.get(id)?.closest(".tab")?.getBoundingClientRect();
+      return rect && x < rect.left + rect.width / 2;
+    }) ?? null;
+    return { pane, before, split: false };
+  };
+  const cancelDrag = () => { drag.current = null; setDrop(null); };
+  const navigateTabs = (event: React.KeyboardEvent, pane: Pane, label: string, index: number) => {
+    const ids = stripIds(pane);
+    if (event.key === "Escape") {
+      cancelDrag();
+      return;
+    }
+    if (event.ctrlKey && event.shiftKey && ["ArrowLeft", "ArrowRight"].includes(event.key)) {
+      event.preventDefault();
+      const to = event.key === "ArrowLeft" ? "left" : "right";
+      if (!split || to !== pane) moveTab(label, { pane: to, before: null, split: !split }, snapshot.pickerSession);
+      return;
+    }
     let next: number;
     switch (event.key) {
-      case "ArrowLeft": next = (index - 1 + tabs.length) % tabs.length; break;
-      case "ArrowRight": next = (index + 1) % tabs.length; break;
+      case "ArrowLeft": next = index - 1; break;
+      case "ArrowRight": next = index + 1; break;
       case "Home": next = 0; break;
-      case "End": next = tabs.length - 1; break;
+      case "End": next = ids.length - 1; break;
       case "Delete": event.preventDefault(); closeTab(label, true); return;
       default: return;
     }
     event.preventDefault();
-    activateTab(tabs[next].label, true);
+    activateTab(ids[(next + ids.length) % ids.length], true);
+  };
+
+  const toolbarShortcut = (event: React.KeyboardEvent) => {
+    if (event.defaultPrevented || event.altKey || !event.ctrlKey) return;
+    const target = event.target as HTMLElement;
+    const strip = target.closest<HTMLElement>("[data-pane]");
+    const focused = isSplit(layout) ? layout.focused : "left";
+    const pane = strip ? (strip.dataset.pane === "right" ? "right" : "left") : focused;
+    const ids = stripIds(pane);
+    const label = target.closest<HTMLElement>("[data-label]")?.dataset.label ?? (pane === "left" ? left : right);
+    if (event.key.toLowerCase() === "t") {
+      event.preventDefault();
+      newTab(pane);
+    } else if (label && event.key.toLowerCase() === "w") {
+      event.preventDefault();
+      closeTab(label, true);
+    } else if (label && event.key === "Tab") {
+      event.preventDefault();
+      activateTab(ids[(ids.indexOf(label) + (event.shiftKey ? -1 : 1) + ids.length) % ids.length], true);
+    }
+  };
+
+  const renderStrip = (pane: Pane, selected: string | null) => {
+    const ids = stripIds(pane);
+    const side = pane === "left" ? "左栏" : "右栏";
+    const receiving = drop?.pane === pane && !drop.split;
+    return <div className={`strip ${receiving ? "receiving" : ""}`} data-pane={pane} data-tauri-drag-region
+      style={split && pane === "left" ? { flex: `0 0 ${divider}px` } : undefined}>
+      <TabScroller name={split ? side + "标签" : "打开的文档"} count={ids.length} selected={selected} index={selected ? ids.indexOf(selected) : -1}>
+        {ids.map((label, index) => {
+          const tab = pages.get(label)!;
+          const current = label === selected;
+          return <div key={label} data-label={label} role="presentation"
+            className={`tab ${current ? "active" : ""} ${active === label ? "focused" : ""} ${receiving && drop.before === label ? "insert" : ""} ${receiving && !drop.before && index === ids.length - 1 ? "insert-end" : ""}`}
+            onMouseDown={event => { if (event.button === 1) { event.preventDefault(); closeTab(label); } }}>
+            <button type="button" role="tab" className="tab-select" aria-selected={current}
+              tabIndex={current && !error ? 0 : -1} title={tab.title} aria-label={tab.title}
+              ref={element => { if (element) tabButtons.current.set(label, element); else tabButtons.current.delete(label); }}
+              onKeyDown={event => navigateTabs(event, pane, label, index)}
+              onPointerDown={event => {
+                if (event.button !== 0 || !event.isPrimary) return;
+                suppressClick.current = false;
+                event.currentTarget.setPointerCapture(event.pointerId);
+                drag.current = { label, x: event.clientX, y: event.clientY, moved: false, session: snapshot.pickerSession };
+              }}
+              onPointerMove={event => {
+                const start = drag.current;
+                if (!start || start.label !== label) return;
+                if (!start.moved && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 5) return;
+                start.moved = true;
+                suppressClick.current = true;
+                setDrop(dropTarget(event.clientX, event.clientY, label));
+              }}
+              onPointerUp={event => {
+                const start = drag.current;
+                cancelDrag();
+                if (!start?.moved) return;
+                const target = dropTarget(event.clientX, event.clientY, label);
+                if (target) moveTab(label, target, start.session);
+              }}
+              onLostPointerCapture={cancelDrag}
+              onClick={event => { if (!event.detail || !suppressClick.current) activateTab(label); }}>
+              <span className="tab-title">{tab.title}</span>
+              {tab.loading && <span className="tab-loading" aria-label="加载中"/>}
+            </button>
+            {tab.error && <button type="button" className="tab-close tab-load-error" title={`${tab.error}；点击重试`} aria-label="重试加载页面" onClick={() => { void perform("无法重试", () => invoke("reload_tab", { label })); }}>↻</button>}
+            <button type="button" className="tab-close" aria-label={`关闭 ${tab.title}`} title={`关闭 ${tab.title}`}
+              tabIndex={current && !error ? 0 : -1} onClick={event => closeTab(label, event.detail === 0)}>
+              <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12"><path d="M2 2 L10 10 M10 2 L2 10" stroke="currentColor" strokeWidth="1.3" /></svg>
+            </button>
+          </div>;
+        })}
+      </TabScroller>
+      <button type="button" className="newtab" ref={pane === "left" ? newTabButton : undefined} onClick={() => newTab(pane)}
+        title={split ? side + "新建标签页" : "新建标签页"} aria-label={split ? side + "新建标签页" : "新建标签页"}>
+        <svg aria-hidden="true" width="14" height="14" viewBox="0 0 12 12"><path d="M6 1.5 V10.5 M1.5 6 H10.5" stroke="currentColor" strokeWidth="1.3" /></svg>
+      </button>
+    </div>;
   };
 
   return (
     <div className="app">
-      <div className="tabbar" data-tauri-drag-region
-        onKeyDown={(event) => {
-          if (!event.ctrlKey || event.altKey) return;
-          if (event.key.toLowerCase() === "t") { event.preventDefault(); newTab(); }
-          else if (event.key.toLowerCase() === "w" && active) { event.preventDefault(); closeTab(active, true); }
-          else if (event.key === "Tab" && tabs.length) {
-            event.preventDefault();
-            const index = tabs.findIndex((tab) => tab.label === active);
-            activateTab(tabs[(index + (event.shiftKey ? -1 : 1) + tabs.length) % tabs.length].label, true);
-          }
-        }}>
-        <div className="tab-workspace">
-          <div className="tab-scroll" ref={tabScroll} role="tablist" aria-label="打开的文档" aria-describedby="tab-help" data-tauri-drag-region>
-            {tabs.map((tab) => (
-              <div className={`tab ${tab.label === active ? "active" : ""} ${tab.split ? "split-tab" : ""}`} key={tab.label} role="presentation"
-                onMouseDown={(event) => { if (event.button === 1) { event.preventDefault(); closeTab(tab.label); } }}>
-                <button type="button" role="tab" className="tab-select" aria-selected={tab.label === active}
-                  tabIndex={tab.label === toolbarTab && !error ? 0 : -1} title={tab.title} aria-label={`${tab.title}${tab.split ? "，分屏标签" : ""}${tab.error ? `，${tab.error}` : ""}`}
-                  ref={(element) => { if (element) tabButtons.current.set(tab.label, element); else tabButtons.current.delete(tab.label); }}
-                  onKeyDown={(event) => navigateTabs(event, tab.label)} onClick={() => activateTab(tab.label)}>
-                  {tab.split && <svg className="tab-split-icon" aria-hidden="true" width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.4"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M10 3v14"/></svg>}
-                  <span className={`tab-title ${tab.focused === "left" ? "focused-title" : ""}`}>{tab.leftTitle}</span>
-                  {tab.rightTitle && <><span className="tab-title-divider" aria-hidden="true"/><span className={`tab-title ${tab.focused === "right" ? "focused-title" : ""}`}>{tab.rightTitle}</span></>}
-                  {tab.loading && <span className="tab-loading" aria-label="加载中"/>}
-                </button>
-                {tab.error && <button type="button" className="tab-close tab-load-error" title={`${tab.error}；点击重试`} aria-label="重试加载页面" onClick={() => { void perform("无法重试", () => invoke("reload_tab", { label: tab.errorLabel })); }}>↻</button>}
-                <button type="button" className="tab-close" aria-label={`关闭 ${tab.title}`} title={`关闭 ${tab.title}`}
-                  tabIndex={tab.label === active && !error ? 0 : -1} onClick={(event) => closeTab(tab.label, event.detail === 0)}>
-                  <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12"><path d="M2 2 L10 10 M10 2 L2 10" stroke="currentColor" strokeWidth="1.3" /></svg>
-                </button>
-              </div>
-            ))}
-          </div>
+      <div className="tabbar" onKeyDown={toolbarShortcut} data-tauri-drag-region>
+        <div className="tab-workspace" data-tauri-drag-region>
+          {renderStrip("left", left)}
+          {split && renderStrip("right", right)}
+          {drop?.split && <span className={`split-hint ${drop.pane}`}>{drop.pane === "left" ? "在左侧分栏" : "在右侧分栏"}</span>}
           {error && <div className="bar-error">
             <span className="bar-error-text" role="alert" tabIndex={0} title={error.message}>{error.message}</span>
             {error.retry && <button type="button" onClick={error.retry}>重试</button>}
@@ -231,17 +370,14 @@ export default function App() {
             }}>×</button>
           </div>}
         </div>
-        <button type="button" className="newtab" ref={newTabButton} onClick={newTab} title="新建标签页" aria-label="新建标签页">
-          <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12"><path d="M6 1.5 V10.5 M1.5 6 H10.5" stroke="currentColor" strokeWidth="1.3" /></svg>
-        </button>
         {notice && <DownloadNotice notice={notice} onDismiss={dismissNotice} onClose={() => {
           dismissNotice();
           (active ? tabButtons.current.get(active) : newTabButton.current)?.focus();
         }} />}
         <div className={`split-controls ${split ? "on" : ""}`}>
-          <button type="button" className="split-toggle" aria-pressed={split} disabled={splitBusy || !tabs.length}
-            title={split ? "退出分屏" : snapshot.viewport.canSplit ? "分屏浏览" : "分屏浏览（请先扩大窗口）"}
-            aria-label={split ? "退出分屏" : "分屏浏览"}
+          <button type="button" className="split-toggle" aria-pressed={split} disabled={splitBusy || !leftTabs.length || (!split && !viewport.canSplit)}
+            title={!split && !viewport.canSplit ? "请先扩大窗口再分屏" : splitAction}
+            aria-label={splitAction}
             onClick={() => {
               if (splitLock.current) return;
               splitLock.current = true; setSplitBusy(true);
@@ -249,7 +385,7 @@ export default function App() {
                 .finally(() => { splitLock.current = false; setSplitBusy(false); });
             }}>
             <svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M10 3v14"/></svg>
-            <span>分屏</span>
+            <span>{layout.mode === "picking" ? "取消" : split ? "合并" : "分屏"}</span>
           </button>
 
         </div>
@@ -275,7 +411,7 @@ export default function App() {
           </button>
         </div>
       </div>
-      <p id="tab-help" className="sr-only">左右方向键、Home、End 切换标签；Delete 关闭标签；Enter 进入文档。标签栏内可使用 Ctrl+T 新建、Ctrl+W 关闭、Ctrl+Tab 切换。</p>
+      <p id="tab-help" className="sr-only">Ctrl+Shift+左右方向键移动到指定栏。左右方向键、Home、End 切换标签；Delete 关闭标签；Enter 进入文档。标签栏内可使用 Ctrl+T 新建、Ctrl+W 关闭、Ctrl+Tab 切换。</p>
     </div>
   );
 }
