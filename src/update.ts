@@ -1,6 +1,8 @@
 /** 与 Rust 侧 UpdateStatus 对应（serde tag = "kind"） */
 export type UpdateStatus =
   | { kind: "idle" }
+  | { kind: "unavailable" }
+  | { kind: "noPackage" }
   | { kind: "checking" }
   | { kind: "upToDate"; checked_at: number }
   | { kind: "available"; version: string }
@@ -21,6 +23,8 @@ export function isUpdateStatus(value: unknown): value is UpdateStatus {
   const count = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0;
   switch (status.kind) {
     case "idle":
+    case "unavailable":
+    case "noPackage":
     case "checking": return true;
     case "upToDate": return count(status.checked_at);
     case "available":
@@ -58,6 +62,10 @@ export function statusTitle(s: UpdateStatus): string {
   switch (s.kind) {
     case "idle":
       return "尚未检查更新";
+    case "unavailable":
+      return "测试版不安装正式版更新";
+    case "noPackage":
+      return "当前发布尚未提供 Mac 更新包";
     case "checking":
       return "正在检查更新…";
     case "upToDate":

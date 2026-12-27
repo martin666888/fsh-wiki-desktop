@@ -75,20 +75,20 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "${{ github.ref_name }}"
           releaseBody: |
-            - 修复未登录时飞书授权跳转被中断、登录页持续加载的问题。
-            - 分屏后左右两栏各有独立的标签栏，可分别新建、切换和关闭标签。
-            - 支持拖动标签排序、跨栏移动和合并两栏，保留已打开的页面。
-            - 设置窗口改为左侧切换「显示字体」和「关于」，右侧展示对应选项。
+            - Mac 版支持应用内更新，默认启动时检查并自动下载，可在「设置 → 关于」中调整。
+            - 下载完成后，点击「重启并安装」即可升级。已验证的更新包可离线安装。
+            - Windows 版保留原有更新流程，默认启动时检查、手动下载。
+            - 使用 v0.1.20 或更早 Mac 版本的用户，请先下载通用 DMG，退出旧版后将新应用拖入「应用程序」文件夹。
           releaseDraft: true
           prerelease: ${{ steps.metadata.outputs.prerelease }}
           includeUpdaterJson: false
           args: --ci -- --locked
 
-      - name: Verify installer and upload updater manifest
+      - name: Verify Windows installer and signed version
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ steps.build.outputs.releaseId }}
-        run: npm run release:manifest
+        run: node scripts/release.mjs verify-windows
 
   macos:
     needs: release
@@ -129,10 +129,13 @@ jobs:
           npm run check
           npm run check:rust
 
-      - name: Build universal Mac installer
-        run: npm run tauri -- build --ci --target universal-apple-darwin --bundles app,dmg -- --locked
+      - name: Build universal Mac installer and signed updater
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run tauri -- build --ci --config src-tauri/tauri.macos-release.conf.json --target universal-apple-darwin --bundles app,dmg -- --locked
 
-      - name: Verify and upload Mac installer to draft
+      - name: Verify and upload Mac installer and updater to draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -140,21 +143,38 @@ jobs:
           bundle="src-tauri/target/universal-apple-darwin/release/bundle"
           app="$bundle/macos/飞书文档轻客户端.app"
           dmg="$bundle/dmg/飞书文档轻客户端_${RELEASE_TAG#v}_universal.dmg"
+          archive="$app.tar.gz"
+          test -s "$archive"
+          test -s "$archive.sig"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Contents/Info.plist")" = "com.webstudy.feishu-desktop"
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "${RELEASE_TAG#v}"
           architectures="$(lipo -archs "$app/Contents/MacOS/feishu-desktop")"
           [[ " $architectures " == *" arm64 "* && " $architectures " == *" x86_64 "* ]]
           codesign --verify --deep --strict "$app"
+          download_dir="$(mktemp -d)"
+          tar -xzf "$archive" -C "$download_dir"
+          unpacked="$download_dir/飞书文档轻客户端.app"
+          codesign --verify --deep --strict "$unpacked"
+          diff -qr "$app" "$unpacked"
           hdiutil verify "$dmg"
           test "$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq '.draft')" = true
           test "$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq '.tag_name')" = "$RELEASE_TAG"
-          gh release upload "$RELEASE_TAG" "$dmg" --repo "$GITHUB_REPOSITORY" --clobber
+          # 使用 ASCII 文件名，避免 GitHub 规范化中文名称时丢失应用文件名。
+          updater="$download_dir/FeishuDesktop-${RELEASE_TAG#v}-universal.app.tar.gz"
+          cp "$archive" "$updater"
+          cp "$archive.sig" "$updater.sig"
+          gh release upload "$RELEASE_TAG" "$dmg" "$updater" "$updater.sig" --repo "$GITHUB_REPOSITORY" --clobber
           # 重新下载上传后的映像；任一平台失败时保持草稿。
-          download_dir="$(mktemp -d)"
           asset_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq '.assets[] | select(.name | endswith("_universal.dmg")) | .id')"
           [[ "$asset_id" =~ ^[1-9][0-9]*$ ]]
           gh api "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" --header 'Accept: application/octet-stream' > "$download_dir/installer.dmg"
           cmp "$dmg" "$download_dir/installer.dmg"
           hdiutil verify "$download_dir/installer.dmg"
+
+      - name: Verify both signed packages and upload one updater manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npm run release:manifest
 
       - name: Verify both platforms and publish
         env:

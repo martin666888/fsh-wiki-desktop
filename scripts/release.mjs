@@ -4,10 +4,10 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { tmpdir } from "node:os";
 import { checkProject, readJson, compareStableVersions } from "./check-project.mjs";
-import { verifyInstaller } from "./verify-signature.mjs";
+import { windowsUpdate, releasePlatforms, verifyManifest } from "./release-assets.mjs";
 
 const [mode] = process.argv.slice(2);
-assert.ok(["prepare", "manifest", "publish"].includes(mode), "用法: node scripts/release.mjs prepare|manifest|publish");
+assert.ok(["prepare", "verify-windows", "manifest", "publish"].includes(mode), "用法: node scripts/release.mjs prepare|verify-windows|manifest|publish");
 assert.equal(process.argv.length, 3, "不接受其他命令行参数");
 const tag = process.env.RELEASE_TAG;
 assert.ok(tag, "缺少 RELEASE_TAG");
@@ -50,44 +50,26 @@ function draftRelease() {
   return release;
 }
 
-function releaseFiles(release, withManifest) {
-  const assets = release.assets;
-  assert.ok(Array.isArray(assets), "Release assets 无效");
-  const installers = assets.filter((asset) => asset.name.endsWith(".exe"));
-  assert.equal(installers.length, 1, "Release 必须且只能有一个 NSIS 安装器");
-  const installer = installers[0];
-  assert.ok(installer.name.endsWith(`_${version.version}_x64-setup.exe`), "安装器名称与版本/架构不符");
-  assert.ok(installer.size <= 128 * 1024 * 1024, "安装器超过客户端 128 MiB 限制");
-  const assetByName = (name) => {
-    const matches = assets.filter((asset) => asset.name === name);
-    assert.equal(matches.length, 1, `缺少或重复的资源: ${name}`);
-    assert.equal(matches[0].state, "uploaded", `资源未完成上传: ${name}`);
-    assert.ok(matches[0].size > 0, `空资源: ${name}`);
-    return matches[0];
-  };
-  const selected = [assetByName(installer.name), assetByName(`${installer.name}.sig`)];
-  assert.ok(selected[1].size <= 16 * 1024, "签名资源过大");
-  if (withManifest) {
-    const macInstallers = assets.filter((asset) => asset.name.endsWith(".dmg"));
-    assert.equal(macInstallers.length, 1, "Release 必须且只能有一个 Mac 通用安装包");
-    assert.ok(macInstallers[0].name.endsWith(`_${version.version}_universal.dmg`), "Mac 安装包名称与版本/架构不符");
-    assetByName(macInstallers[0].name);
-    selected.push(assetByName("latest.json"));
-  }
-  if (withManifest) assert.ok(selected[2].size <= 64 * 1024, "更新清单过大");
+function download(asset) {
+  assert.ok(Number.isSafeInteger(asset.id) && asset.id > 0, "资源 ID 无效");
+  const bytes = gh(["api", `repos/${repo}/releases/assets/${asset.id}`, "--header", "Accept: application/octet-stream"], asset.size + 1024);
+  assert.equal(bytes.length, asset.size, `资源长度不匹配: ${asset.name}`);
+  return bytes;
+}
+
+function releaseContext(release) {
+  assert.ok(Array.isArray(release.assets), "Release assets 无效");
+  return { repo, tag, assets: release.assets, publicKey: config.plugins.updater.pubkey, download };
+}
+
+function tempFile(name) {
   const directory = mkdtempSync(join(resolve(process.env.RUNNER_TEMP ?? tmpdir()), "feishu-release-"));
-  for (const asset of selected) {
-    assert.ok(!asset.name.includes("/") && !asset.name.includes("\\"), "资源名不能包含路径");
-    const downloaded = gh(["api", `repos/${repo}/releases/assets/${asset.id}`, "--header", "Accept: application/octet-stream"], asset.size + 1024);
-    assert.equal(downloaded.length, asset.size, `资源长度不匹配: ${asset.name}`);
-    writeFileSync(join(directory, asset.name), downloaded);
-  }
-  const signature = readFileSync(join(directory, `${installer.name}.sig`), "utf8").trim();
-  const bytes = readFileSync(join(directory, installer.name));
-  verifyInstaller(bytes, signature, config.plugins.updater.pubkey, version.version);
-  assert.ok(bytes.subarray(0, 2).equals(Buffer.from("MZ")) && bytes.includes(Buffer.from("efbeadde4e756c6c736f6674496e7374", "hex")), "安装包不是客户端支持的 NSIS 格式");
-  const url = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(installer.name)}`;
-  return { directory, signature, url };
+  return join(directory, name);
+}
+
+function verifiedPlatforms(context) {
+  const archive = readFileSync("src-tauri/target/universal-apple-darwin/release/bundle/macos/飞书文档轻客户端.app.tar.gz");
+  return releasePlatforms(context, archive);
 }
 
 if (mode === "prepare") {
@@ -102,26 +84,25 @@ if (mode === "prepare") {
     }
   }
   console.log(`发布前检查通过: ${tag}，${version.prerelease ? "预发布" : "稳定版"}`);
+} else if (mode === "verify-windows") {
+  windowsUpdate(releaseContext(draftRelease()));
+  console.log(`${tag} Windows 安装包及可信版本验签通过`);
 } else if (mode === "manifest") {
-  const files = releaseFiles(draftRelease(), false);
+  const platforms = verifiedPlatforms(releaseContext(draftRelease()));
   const manifest = {
     version: version.version,
     notes: `自动发布 ${tag}`,
     pub_date: new Date().toISOString(),
-    platforms: { "windows-x86_64": { signature: files.signature, url: files.url } },
+    platforms,
   };
-  const path = join(files.directory, "latest.json");
+  const path = tempFile("latest.json");
   writeFileSync(path, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
   gh(["release", "upload", tag, path, "--repo", repo, "--clobber"]);
   console.log(`${tag} 安装包及可信版本验签通过，清单已上传草稿`);
 } else {
   const release = draftRelease();
-  const files = releaseFiles(release, true);
-  const manifest = JSON.parse(readFileSync(join(files.directory, "latest.json"), "utf8"));
-  assert.equal(manifest.version, version.version, "更新清单版本不一致");
-  assert.ok(Number.isFinite(Date.parse(manifest.pub_date)), "更新清单日期无效");
-  assert.deepEqual(Object.keys(manifest.platforms), ["windows-x86_64"], "更新清单平台不符");
-  assert.deepEqual(manifest.platforms["windows-x86_64"], { signature: files.signature, url: files.url }, "更新清单必须指向刚刚验证的安装器及签名");
+  const context = releaseContext(release);
+  verifyManifest(context, verifiedPlatforms(context));
   if (!version.prerelease) {
     const latest = api(`repos/${repo}/releases/latest`, true);
     if (latest) {
@@ -129,7 +110,7 @@ if (mode === "prepare") {
       assert.ok(compareStableVersions(version.version, latest.tag_name.slice(1)) > 0, "已有更新的稳定版本，保留本次草稿");
     }
   }
-  const publishPath = join(files.directory, "publish.json");
+  const publishPath = tempFile("publish.json");
   writeFileSync(publishPath, JSON.stringify({ draft: false, prerelease: version.prerelease, make_latest: version.prerelease ? "false" : "true" }));
   // 最后一步单次 PATCH：检查全部完成后才公开，预发布永远不切换 latest。
   gh(["api", "--method", "PATCH", `repos/${repo}/releases/${release.id}`, "--input", publishPath]);

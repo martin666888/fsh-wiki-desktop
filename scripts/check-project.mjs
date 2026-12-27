@@ -65,8 +65,14 @@ export function checkProject(tag = undefined) {
   assert.deepEqual(config.bundle?.targets, ["nsis"], "当前发布校验仅支持一个 NSIS 安装器");
   const macConfig = readJson("src-tauri/tauri.macos.conf.json");
   assert.deepEqual(macConfig.bundle?.targets, ["app", "dmg"], "Mac 构建必须生成应用与磁盘映像");
-  assert.equal(macConfig.bundle?.createUpdaterArtifacts, false, "Mac 版暂不接入 Windows 更新通道");
+  assert.equal(macConfig.bundle?.createUpdaterArtifacts, false, "本地 Mac 打包不应依赖正式更新私钥");
+  const macRelease = readJson("src-tauri/tauri.macos-release.conf.json");
+  assert.deepEqual(macRelease, { bundle: { createUpdaterArtifacts: true } }, "Mac 正式构建必须单独生成签名更新包");
+  const testConfig = readJson("src-tauri/tauri.test.conf.json");
+  assert.equal(testConfig.bundle?.createUpdaterArtifacts, false, "测试构建不应生成正式更新包");
+  assert.notEqual(testConfig.identifier, config.identifier, "测试版必须使用独立的应用标识");
   assert.ok(!macConfig.plugins?.updater, "Mac 配置不能替换既有更新公钥");
+  assert.equal(config.plugins?.updater?.requireSignedVersion, true, "更新签名必须绑定版本号");
   assert.ok(config.plugins?.updater?.pubkey?.trim(), "缺少更新公钥");
   assert.ok(config.plugins.updater.endpoints?.length, "缺少更新入口");
   for (const endpoint of config.plugins.updater.endpoints) {

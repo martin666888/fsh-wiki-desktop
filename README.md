@@ -1,6 +1,6 @@
 # 飞书文档轻客户端
 
-将飞书文档网页版封装为桌面窗口。基于 Tauri 2、React，Windows 使用系统 WebView2，macOS 使用系统 WKWebView。支持多标签、分屏和自定义显示字体；Windows 提供分阶段更新，Mac 版使用 DMG 手动安装与更新。
+将飞书文档网页版封装为桌面窗口。基于 Tauri 2、React，Windows 使用系统 WebView2，macOS 使用系统 WKWebView。支持多标签、分屏和自定义显示字体；Windows 和 Mac 均支持在应用内检查、下载并安装更新。
 
 ## 功能与边界
 
@@ -56,17 +56,27 @@
 
 ### macOS 数据
 
-Mac 配置文件保存在 `~/Library/Application Support/com.webstudy.feishu-desktop/`，开发构建使用该目录下的 `debug/`。应用包和 DMG 内不写入用户数据，替换 `.app` 时保留字体等配置。WKWebView 的登录状态与网页缓存由系统 WebKit 默认持久化存储管理，`data_directory` 不控制它的位置；开发版和安装版可能共用网站登录状态，自动化原生回归须使用独立应用标识或临时网页存储。
+Mac 在 `~/Library/Application Support/com.webstudy.feishu-desktop/` 保存字体配置、`updates.json` 更新偏好和 `update/pending.json` 待安装缓存。开发构建使用该目录下的 `debug/`。应用包和 DMG 内不写入用户数据，替换 `.app` 时保留字体等配置。WKWebView 的登录状态与网页缓存由系统 WebKit 默认持久化存储管理，`data_directory` 不控制它的位置；开发版和安装版可能共用网站登录状态，自动化原生回归须使用独立应用标识或临时网页存储。
 
-## 更新（Windows）
+## 应用内更新
 
-1. 检查：正式构建启动时可自动检查，也可手动触发。已有有效待安装缓存时跳过启动自动检查，避免覆盖「已下载」。开发构建不自动查询线上更新。
-2. 下载：默认手动，可在「关于」中开启自动下载。进度累计所有数据块；总长度未知时显示已下载大小。检查和下载可以取消，检查总超时 30 秒，下载总超时 5 分钟，网络读取停滞也有超时。
-3. 安装：下载后将 bytes、原始签名、受保护版本及元数据一起保存，并在 `data/update/setup-<版本>.exe` 生成验签后的 NSIS 安装包。已有有效待安装缓存会在启动时生成或恢复缺失、损坏的 EXE，无需再次下载。重启恢复与安装前均用内置公钥重新验签，并确认签名版本、缓存版本和当前版本关系；有效缓存支持完全离线安装。损坏、半文件、版本不匹配或不兼容缓存不会启动安装器。
+在「设置 → 关于」中可以手动检查更新，也可以分别控制「启动时检查更新」和「发现新版本后自动下载」。两端正式构建默认在启动时检查。Mac 默认自动下载，Windows 默认手动下载。自动下载也适用于手动检查发现的新版。开发构建不会在启动时查询线上更新。
 
-点击「重启并安装」后进入安装中状态，阻止重复提交。当前产品只接受 NSIS 包；启动 `data/update` 中的安装器前，使用禁止改写/删除的读取句柄再次验签。安装器成功启动才退出当前进程，随后由安装器重新打开应用。安装启动失败会保留错误反馈；EXE 与缓存不会在启动失败、取消安装或安装完成后自动删除。
+1. 有新版时，设置图标会显示提示，点击后直接进入「关于」。检查和下载都可以取消。检查超时为 30 秒，下载超时为 5 分钟。没有总长度时显示已下载大小。
+2. 下载完成后，客户端使用内置公钥验证签名，核对签名绑定的版本和当前平台，将更新包与签名、版本一起原子写入缓存。包大小上限为 128 MiB。重新启动会复核已有缓存，有有效待安装包时跳过联网检查。
+3. 保存正在编辑的内容，点击「重启并安装」。客户端重新读取和验证缓存，支持断网安装。不会在后台自行重启。重启后按原有规则打开首页。
 
-缓存包上限为 128 MiB。有效缓存不会因离线或检查失败消失；重新下载失败也不会覆盖原有完整包。更新服务地址配置在 `src-tauri/tauri.conf.json` 的 `plugins.updater.endpoints`，当前使用本仓库最新正式 Release 中的 `latest.json`。
+更新入口配置在 `src-tauri/tauri.conf.json` 的 `plugins.updater.endpoints`，读取最新稳定版的 `latest.json`。两端只安装高于当前版本的稳定版本。
+
+### Mac
+
+v0.1.20 和更早的 Mac 版本需先用 DMG 手动升级一次。退出旧应用，将新版拖入「应用程序」或个人目录下可写的「应用程序」文件夹，再从该位置启动。旧清单只有 Windows 安装器时，「关于」会提示当前发布尚未提供 Mac 更新包。
+
+Mac 的两个处理器架构共用签名的 `.app.tar.gz`。安装前验证应用标识、版本、可执行文件、处理器架构和应用签名。安装在应用所在卷的临时目录内完成准备，再原子交换新旧应用。替换后校验失败会尝试换回旧版。只读映像、系统隔离运行位置或目录权限不足时，先把应用移到可写的安装位置，再重试已下载的包。更新不修改钥匙串权限。
+
+### Windows
+
+Windows 使用 `data/update/setup-<版本>.exe`。启动时可用有效缓存恢复缺失或损坏的 EXE。安装前用禁止改写和删除的只读句柄再次验签，只启动 NSIS 安装器。安装器成功启动后客户端才退出。启动失败、取消安装或安装完成后保留 EXE 与缓存。
 
 ## 开发与本地检查
 
@@ -84,8 +94,8 @@ npm run check
 npm run check:rust
 ```
 
-- `check:project`：核对 npm、Cargo、Tauri、两份锁文件的版本，并检查 CSP、远程权限与签名发布配置。指定 tag 可运行 `npm run check:project -- --tag v0.1.20`。
-- `check:signatures`：使用 Node 内置 `assert/crypto` 和公开签名向量验证 Ed/ED 兼容、bytes 与可信注释篡改拒绝、版本绑定和稳定版顺序，不使用私钥或可执行安装器。
+- `check:project`：核对 npm、Cargo、Tauri、两份锁文件的版本，并检查 CSP、远程权限与签名发布配置。指定 tag 可运行 `npm run check:project -- --tag v0.1.21`。
+- `check:signatures`：使用 Node 内置 `assert/crypto` 和公开签名向量验证 Ed/ED 兼容、bytes 与可信注释篡改拒绝、版本绑定和稳定版顺序，覆盖 Windows 独立验签和双平台更新清单。只用公开测试数据，不使用私钥或可执行安装器。
 - `check`：依次执行上述脚本及 TypeScript/Vite 构建。
 - `check:rust`：依次运行 Rust 格式检查、锁定依赖检查、严格 Clippy 和 Rust 自带的单元测试。已有依赖齐全时，可单独运行 cargo check/clippy/test 并增加 `--offline`。
 
@@ -115,7 +125,7 @@ npm run build:mac
 `tauri.macos.conf.json` 会在 Mac 上自动合并到基础配置，生成当前机器架构的包，不改变 Windows 的 NSIS 发布流程。Apple Silicon Mac 的输出为：
 
 - `src-tauri/target/release/bundle/macos/飞书文档轻客户端.app`
-- `src-tauri/target/release/bundle/dmg/飞书文档轻客户端_0.1.20_aarch64.dmg`
+- `src-tauri/target/release/bundle/dmg/飞书文档轻客户端_0.1.21_aarch64.dmg`
 
 打开 DMG，将应用拖入「应用程序」后启动。后续修改重复检查和打包，再退出旧应用并替换即可；包内已嵌入前端资源，启动不依赖 Vite。Intel Mac 需在 Intel Mac 上构建，或在本机安装对应 Rust target 后构建通用包：
 
@@ -128,7 +138,7 @@ npm run tauri -- build --ci --bundles app,dmg --target universal-apple-darwin --
 
 Mac 的远程飞书页面使用 Chromium 兼容 User-Agent 请求现代网页资源，避免飞书 WebKit/Safari 资源分支的主页初始化模块冲突。实际渲染引擎仍是系统 WKWebView；该兼容标识只用于远程文档页面，Windows 使用 WebView2 的默认标识。
 
-Mac 版当前限制：应用内自动更新、WebView2 闲置休眠、选页缩略图、原生分隔线鼠标拖动及页面焦点跟踪尚未移植。分隔线可获得焦点后用方向键、Home/End、Enter 调整。下载使用 WKWebView 的下载回调保存到系统下载文件夹并显示完成或失败提示，完成回调不提供实际路径。Mac 使用通用页面加载回调，尚无与 WebView2 等价的网络错误分类。真实飞书登录和各格式导出仍需人工验收。
+Mac 版当前限制：WebView2 闲置休眠、选页缩略图、原生分隔线鼠标拖动及页面焦点跟踪尚未移植。分隔线可获得焦点后用方向键、Home/End、Enter 调整。下载使用 WKWebView 的下载回调保存到系统下载文件夹并显示完成或失败提示，完成回调不提供实际路径。Mac 使用通用页面加载回调，尚无与 WebView2 等价的网络错误分类。真实飞书登录和各格式导出仍需人工验收。
 
 WKWebView 在网页持久化 WebCrypto 密钥时可能请求访问钥匙串中的「应用名称 WebCrypto Master Key」。这是 WebKit 用来加密本地持久化密钥的主密钥，参见 [WebKit 源码](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/platform/LocalizedStrings.cpp#L1412-L1419)。若系统要求密码，通常使用登录钥匙串的密码；该密码一般与 Mac 登录密码相同。重新编译或更换应用身份后可能重新要求授权。拒绝可能影响网页加密密钥的持久化，但不影响构建和打包；本地验证无需为此授予长期访问。
 
@@ -136,7 +146,7 @@ WKWebView 在网页持久化 WebCrypto 密钥时可能请求访问钥匙串中�
 
 1. 在 GitHub 仓库打开 **Actions → 测试打包 → Run workflow**，选择要测试的分支，再点 **Run workflow**。首次使用前，默认分支和所选分支都要包含 `.github/workflows/test-build.yml`。
 2. 打开这次运行，在 **Artifacts** 下载 Windows x64 的 `setup.exe` 或 Mac 通用 `.dmg`（Apple Silicon 和 Intel）。文件名包含源码版本、运行编号和重试次数，保留 14 天。两边独立构建，一边失败时仍可下载另一边已成功上传的包。
-3. 安装后打开「飞书文档轻客户端测试版」。测试包通过 `src-tauri/tauri.test.conf.json` 使用独立名称和应用标识，保留源码版本号。Mac 使用临时签名，未经 Apple 公证。Windows 客户端仍会检查正式版更新，测试期间请勿安装正式版更新。
+3. 安装后打开「飞书文档轻客户端测试版」。测试包通过 `src-tauri/tauri.test.conf.json` 使用独立名称和应用标识，保留源码版本号。Mac 测试版使用临时签名，未经 Apple 公证，禁用正式版更新。Windows 客户端仍会检查正式版更新，测试期间请勿安装正式版更新。
 
 该流程只接受手动触发，不读取发布私钥、不生成更新签名或 `latest.json`，也不会创建标签或 Release。普通分支推送仍走 Check，正式发布仍走 Release。
 
@@ -156,31 +166,36 @@ npm run tauri -- build --ci -- --locked
 - `飞书文档轻客户端_<版本>_x64-setup.exe`：NSIS 安装器，同时用作更新包。
 - 同名 `.sig`：更新签名，必须随安装器保存并上传；`latest.json` 引用它的内容。
 
-Tauri 2 的 NSIS 更新产物是安装器与签名，无需 v1 的 `.nsis.zip` 包装。当前产品配置使用中文 NSIS；Tauri 本身也支持 MSI，但本项目的离线更新和发布校验明确只支持 NSIS。
+Tauri 2 的 NSIS 更新产物是安装器与签名，无需 v1 的 `.nsis.zip` 包装。Windows 版的离线更新和发布校验仅支持中文 NSIS 安装器。
 
 ## 发版流程
 
-推送 `v<SemVer>` tag 会触发 Release 工作流；这一步会对外发布，需要先完成本地检查并获得发版授权。版本与 tag 必须保持一致。Release 标题与 tag 相同，例如 `v0.1.20`。
+推送 `v<SemVer>` tag 会触发 Release 工作流；这一步会对外发布，需要先完成本地检查并获得发版授权。版本与 tag 必须保持一致。Release 标题与 tag 相同，例如 `v0.1.21`。
 
 准备新版本时同步修改 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`，再更新 `package-lock.json` 和 `src-tauri/Cargo.lock` 中对应的应用版本。不得只改 tag。同步更新 `.github/workflows/release.yml` 中的 `releaseBody` 为该版本的发布说明。先验证待发布版本，例如：
 
 ```powershell
-npm run check:project -- --tag v0.1.20
+npm run check:project -- --tag v0.1.21
 npm run check
 npm run check:rust
 ```
 
 只有源码与锁文件已经全部升级到示例版本，上述 tag 检查才会通过。每次正式发布需高于当前最新稳定版；已公开版本禁止重新上传覆盖。
 
-流水线顺序为：Windows 检查源码/版本 → 构建签名 NSIS 安装器并上传 draft → 重新下载验签并生成 `latest.json` → Mac 检查源码并构建通用 DMG → 验证版本、双架构、应用签名和磁盘映像 → 上传 DMG 并重新下载比对 → 再次验证 Windows 安装器、签名、清单及 Mac 资源完整性 → 单次操作公开 Release。公开之前失败只留下草稿，稳定入口继续指向上一版。修复后可重跑未公开的草稿。
+正式发布使用同一个草稿，两个平台都通过校验后才会公开。
+
+1. Windows 构建签名的 NSIS 安装器并上传草稿。运行 `node scripts/release.mjs verify-windows`，重新下载 EXE 和签名，校验安装器格式和可信版本。
+2. Mac 在 `tauri.macos.conf.json` 上叠加 `tauri.macos-release.conf.json`，生成通用 DMG、`.app.tar.gz` 及其 `.sig`。验证应用标识、版本、双架构、签名、磁盘映像及归档解包后的内容。上传后重新下载并比对。
+3. `release:manifest` 重新下载并验证两个签名包，生成一份 `latest.json`。`windows-x86_64` 仍指向 EXE，`darwin-aarch64` 和 `darwin-x86_64` 指向同一个通用应用归档。
+4. `release:publish` 从草稿复核两种签名和三条平台记录，再一次性公开。中途失败保留草稿，现有稳定入口不变。
 
 Release 工作流全局串行；最终公开前再次拒绝低于或等于当前稳定版的任务。包含预发布标识的 tag（如 `v0.2.0-beta.1`）发布为 prerelease，并明确不修改 latest。当前客户端只跟随稳定入口，不自动接收这些预发布版本。
 
-清单脚本使用构建步骤返回的 Release ID 读取草稿，并按资源 ID 下载验证，避免按 tag 查询仅公开版本时遗漏草稿。下载链接使用 API 的真实资源名，避免 GitHub 规范化中文文件名造成链接错误。`includeUpdaterJson` 关闭，由 `scripts/release.mjs` 统一生成和校验清单。`release:prepare`、`release:manifest`、`release:publish` 是供 CI 使用的发布操作，需要 `GH_TOKEN`、`GITHUB_REPOSITORY` 和 `RELEASE_TAG`；后两步还需构建输出的 `RELEASE_ID`。不要把它们当成普通本地检查命令。
+清单脚本使用构建步骤返回的 Release ID 读取草稿，并按资源 ID 下载验证，避免按 tag 查询仅公开版本时遗漏草稿。下载链接使用 API 的真实资源名，避免 GitHub 规范化中文文件名造成链接错误。`includeUpdaterJson` 关闭，由 `scripts/release.mjs` 统一生成和校验清单。`release:prepare`、`release:manifest`、`release:publish` 是供 CI 使用的发布操作，需要 `GH_TOKEN`、`GITHUB_REPOSITORY` 和 `RELEASE_TAG`；`verify-windows`、`manifest` 和 `publish` 还需构建输出的 `RELEASE_ID`。不要把它们当成普通本地检查命令。
 
 ### 签名保留
 
-仓库 Secrets 保留既有 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。私钥只传给构建步骤，后续校验只使用公开配置；PR 检查无需签名 Secrets。维护签名密钥及密码的独立备份，发布修复不能重新生成或替换公钥，否则现有安装版无法验证新更新。
+仓库 Secrets 保留既有 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。两端共用原有 Tauri 更新密钥，私钥只传给各自的正式构建步骤，后续校验只使用公开配置；PR 检查无需签名 Secrets。维护签名密钥及密码的独立备份，发布修复不能重新生成或替换公钥，否则现有安装版无法验证新更新。
 
 只有从未对外分发过的初始项目才可新建签名密钥：
 
@@ -192,6 +207,6 @@ npm run tauri -- signer generate -w ~/.tauri/fsh-wiki.key -p '<密码>'
 
 ## 已知范围
 
-线上发布提供 Windows x64 NSIS 安装包和 Mac 通用 DMG（Apple Silicon / Intel，macOS 12 及以上）。Mac 采用 ad-hoc 签名、未经过 Apple 公证，使用手动安装更新；`latest.json` 仅服务 Windows 更新。Windows 依赖可用的 WebView2 Runtime；精简系统或缺少 Runtime 的设备需要安装运行时。字体规则对图标和代码子树做了保护，但飞书页面结构可能改变，应结合真实文档回归。当前没有承诺重启恢复全部已打开标签、离线阅读正文或多账户隔离。
+线上发布提供 Windows x64 NSIS 安装包和 Mac 通用 DMG（Apple Silicon / Intel，macOS 12 及以上）。Mac 采用 ad-hoc 应用签名，未经 Apple 公证。应用内更新另用 Tauri 更新签名，DMG 仍用于首次安装和手动升级。Windows 依赖可用的 WebView2 Runtime；精简系统或缺少 Runtime 的设备需要安装运行时。字体规则对图标和代码子树做了保护，但飞书页面结构可能改变，应结合真实文档回归。当前没有承诺重启恢复全部已打开标签、离线阅读正文或多账户隔离。
 
 公开签名向量的第三方许可见 `scripts/NOTICE-minisign.txt`。

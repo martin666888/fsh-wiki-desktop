@@ -1067,15 +1067,19 @@ dependencies = [
 
 [[package]]
 name = "feishu-desktop"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "font-loader",
  "futures-util",
+ "libc",
  "minisign-verify",
+ "plist",
  "semver",
  "serde",
  "serde_json",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

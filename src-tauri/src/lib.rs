@@ -246,7 +246,7 @@ pub fn run() {
             });
             updates::restore_pending_on_boot(&handle);
             power::start(handle.clone());
-            #[cfg(all(windows, not(debug_assertions)))]
+            #[cfg(all(any(windows, target_os = "macos"), not(debug_assertions)))]
             updates::spawn_update_boot(handle);
             Ok(())
         })

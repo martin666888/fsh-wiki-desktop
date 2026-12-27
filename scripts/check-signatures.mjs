@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { releasePlatforms, verifyManifest, windowsUpdate } from "./release-assets.mjs";
 import { verifyInstaller } from "./verify-signature.mjs";
 import { compareStableVersions, parseVersion } from "./check-project.mjs";
 
@@ -31,3 +32,52 @@ assert.throws(() => parseVersion("1.2.3-beta.01"));
 assert.equal(compareStableVersions("1.10.0", "1.9.9"), 1);
 assert.equal(compareStableVersions("1.2.3+new", "1.2.3+old"), 0);
 console.log("公开签名向量、篡改拒绝、可信版本绑定与稳定版顺序检查通过");
+
+// Independent public test vectors signed by the Tauri CLI. The Windows bytes
+// are the non-executable header above. The gzip contains only an empty tar.
+const macBytes = Buffer.from("H4sIAAAAAAAAE2NgGAWjYBSMVAAALq+17wAEAAA=", "base64");
+const winName = "_2.0.0_x64-setup.exe";
+const macName = "FeishuDesktop-2.0.0-universal.app.tar.gz";
+const publicKey = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEEyNDJDRTRBREYyQzIxMjYKUldRbUlTemZTczVDb3RrZjVBS25NRnk0UFBLVUFWZzJqcWhTWmhtQ2hya2NxM3JVMFRxd2lVblYK";
+const payloads = new Map([
+  [winName, bytes],
+  [winName + ".sig", Buffer.from("dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRbUlTemZTczVDb3Vmd0M4bVNSS2ZIcTFTR205bzIxTkgya25oQU9mNDhQSjQ1S1BtUWc1V1E3ek82L0tnaXRjMklPRDRYVldWd1VBUm5zVTlPaG9aN0tIS0F6TjZLU1FNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzM3MTc5CWZpbGU6Zml4dHVyZS5leGUJdmVyc2lvbjoyLjAuMApTMlBTekVLY2dOSmN0T2NZUnVXYjM0SmpzbWxVeURNRjErWDJDbHVSNjhsSlpFWUpZM2tsdnF1eGRZd09EdXpjRFBqL3BpYnNsUHdzS1BIVzAwaG5BZz09Cg==")],
+  [macName, macBytes],
+  [macName + ".sig", Buffer.from("dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRbUlTemZTczVDb2k2d0xnZ1VMRUhFTlFOMTNGZEZEdFZtakNMTDJBYUdNbWN3ajZnYzROSXR4OGVhVXAyQmp4ODFMMDRwK1p5RFRaVHVrWHVHcEJ2RE1lcGszUGc0Wnd3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzM3MTc5CWZpbGU6Zml4dHVyZS5hcHAudGFyLmd6CXZlcnNpb246Mi4wLjAKbjRFYkV6cHZnU2l1Ymp3eGNYaXFMbHd5Z2t0cXllL25wWVFVWi83QXhRNXdGaVJiUXA3UWwvUTdiMGtvSTEyL0RITDF3bmVXdHMyaW9qUkJrUXNMQVE9PQo=")],
+  ["_2.0.0_universal.dmg", Buffer.from("fixture")],
+]);
+function context() {
+  return {
+    repo: "test/client", tag: "v2.0.0", publicKey,
+    assets: [...payloads].map(([name, data]) => ({ name, state: "uploaded", size: data.length })),
+    download: ({ name }) => payloads.get(name),
+  };
+}
+const windowsOnly = context();
+windowsOnly.assets = windowsOnly.assets.slice(0, 2);
+const windowsEntry = windowsUpdate(windowsOnly);
+assert.equal(windowsEntry.url, "https://github.com/test/client/releases/download/v2.0.0/" + winName);
+assert.throws(() => releasePlatforms(windowsOnly, macBytes), /dmg/);
+const platforms = releasePlatforms(context(), macBytes);
+assert.deepEqual(platforms["windows-x86_64"], windowsEntry);
+assert.equal(platforms["darwin-aarch64"].url, "https://github.com/test/client/releases/download/v2.0.0/" + macName);
+assert.deepEqual(platforms["darwin-x86_64"], platforms["darwin-aarch64"]);
+assert.throws(() => releasePlatforms(context(), Buffer.from("different build")), /归档不一致/);
+const tampered = context();
+tampered.download = (asset) => asset.name === macName ? Buffer.from("modified") : payloads.get(asset.name);
+assert.throws(() => releasePlatforms(tampered, macBytes), /签名验证失败/);
+const partial = context();
+partial.assets = partial.assets.filter(({ name }) => name !== macName + ".sig");
+assert.throws(() => releasePlatforms(partial, macBytes), /app.tar.gz.sig/);
+
+const manifest = { version: "2.0.0", pub_date: new Date().toISOString(), platforms: { ...platforms } };
+const checkManifest = () => {
+  payloads.set("latest.json", Buffer.from(JSON.stringify(manifest)));
+  verifyManifest(context(), platforms);
+};
+checkManifest();
+manifest.platforms["darwin-aarch64"] = windowsEntry;
+assert.throws(checkManifest, /双平台/);
+delete manifest.platforms["darwin-aarch64"];
+assert.throws(checkManifest, /双平台/);
+console.log("Windows 独立验签、双架构 Mac 归档及联合更新清单检查通过");
